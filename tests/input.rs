@@ -1560,6 +1560,7 @@ fn rb3_persisted_youtube_view_is_not_a_trap() {
             player_bar_hidden: app.player_bar_state.hidden,
             playlist_col: &PlaylistColumnState::default(),
             pane_workspace: None,
+            windows: None,
         },
     )
     .unwrap();

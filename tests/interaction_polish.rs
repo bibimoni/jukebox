@@ -462,16 +462,22 @@ fn duplicate_module_warning_on_split() {
     );
     // Now there are 2 panes: the original (Artists, unfocused) + new
     // (Placeholder, focused). The new pane is focused.
-    // Press `1` to change the focused pane to Artists — this creates
-    // a duplicate (both panes show Artists). A toast should warn.
+    // Open the module picker via `m` and pick Artists (the first entry,
+    // cursor 0) to create a duplicate. A toast should warn.
     app.status_toast = None; // Clear any prior toast
     handle_key(
         &mut app,
-        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+    );
+    // The module picker overlay should be open. Press Enter to confirm
+    // the default cursor (Artists at index 0).
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
     );
     assert!(
         app.status_toast.is_some(),
-        "pressing 1 to create a duplicate Artists pane should emit a warning toast"
+        "confirming Artists in the module picker when another pane already shows it should emit a warning toast"
     );
     let toast = app.status_toast.as_ref().unwrap();
     assert!(

@@ -1137,6 +1137,16 @@ impl App {
             return false;
         }
         if slot == self.windows.active_slot {
+            // Already active. Still sync app.view in case it was mutated
+            // directly (e.g. a test setting app.view = View::Youtube without
+            // updating active_slot). No workspace swap needed.
+            let module = crate::tui::pane::input::focused_module(&self.pane_workspace);
+            if let Some(view) = crate::tui::pane::input::module_to_view(module) {
+                self.view = view;
+            }
+            if let Some(tab) = crate::tui::pane::input::module_to_yt_tab(module) {
+                self.yt_view.tab = tab;
+            }
             return true;
         }
         // 1. Save current pane_workspace back into the old active window.

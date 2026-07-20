@@ -568,7 +568,16 @@ fn dispatch_keymap_action(app: &mut App, key: KeyEvent) -> bool {
         Action::NavigationViewArtists => { app.switch_window(0); true }
         Action::NavigationViewPlaylists => { app.switch_window(1); true }
         Action::NavigationViewQueue => { app.switch_window(2); true }
-        Action::NavigationViewYoutube => { app.switch_window(3); true }
+        Action::NavigationViewYoutube => {
+            let was_yt = app.view == View::Youtube;
+            app.switch_window(3);
+            if !was_yt {
+                app.set_status_toast(
+                    "YT: 1-4 view · Tab cycle · [ ] tabs · Esc exit".into(),
+                );
+            }
+            true
+        }
         Action::NavigationViewCycleNext => {
             cycle_view(app, true);
             true

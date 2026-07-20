@@ -596,6 +596,7 @@ fn def014_last_played_state_round_trip() {
             player_bar_hidden: false,
             playlist_col: &jukebox::tui::app::PlaylistColumnState::default(),
             pane_workspace: None,
+            windows: None,
         },
     )
     .unwrap();

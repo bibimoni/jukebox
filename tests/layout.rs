@@ -254,6 +254,9 @@ fn breadcrumbs_cover_all_views_and_artist_depths() {
 fn active_tab_and_separator_are_rendered_across_full_width() {
     let mut app = build_app();
     app.view = View::Queue;
+    // The tab bar highlights app.windows.active_slot, so switch the
+    // active window to Queue (slot 2) to match app.view.
+    app.switch_window(2);
     let width = 120;
     let backend = TestBackend::new(width, 25);
     let mut term = Terminal::new(backend).unwrap();
