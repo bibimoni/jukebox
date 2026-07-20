@@ -11,19 +11,50 @@ fn main() -> anyhow::Result<()> {
     // `verbose`. `Cmd::Play` applies it to the App after construction.
     let verbosity = cli::Verbosity::from_flags(args.quiet, args.verbose);
     match args.cmd.unwrap_or(Cmd::Play) {
-        Cmd::Config { args } => {
-            let _cfg = cli::ensure_config()?;
-            if !args.is_empty() {
-                eprintln!(
-                    "config edits are not yet supported; edit {}",
-                    config::config_path().display()
-                );
-            } else {
+        Cmd::Config { args: cfg_args } => {
+            if cfg_args.is_empty() {
+                let cfg = cli::ensure_config()?;
+                let _ = cfg;
                 println!("config: {}", config::config_path().display());
+                return Ok(());
+            }
+            // `jukebox config set <field> <value>`
+            let mut it = cfg_args.iter();
+            match (it.next().map(|s| s.as_str()), it.next(), it.next()) {
+                (Some("set"), Some(field), Some(value)) => {
+                    let mut cfg = config::Config::load()?.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no config found at {}; run `jukebox --source <path>` first",
+                            config::config_path().display()
+                        )
+                    })?;
+                    match field.as_str() {
+                        "source_dir" => {
+                            cfg.source_dir = cli::expand_tilde(value)?;
+                        }
+                        "filtered_dir" => {
+                            cfg.filtered_dir = cli::expand_tilde(value)?;
+                        }
+                        "player" => {
+                            cfg.player = match value.as_str() {
+                                "mpv" => config::PlayerKind::Mpv,
+                                "afplay" => config::PlayerKind::Afplay,
+                                _ => anyhow::bail!("unknown player: {value} (expected mpv or afplay)"),
+                            };
+                        }
+                        "switch_sample_rate" => {
+                            cfg.switch_sample_rate = matches!(value.as_str(), "true" | "yes" | "1");
+                        }
+                        _ => anyhow::bail!("unknown config field: {field} (settable: source_dir, filtered_dir, player, switch_sample_rate)"),
+                    }
+                    cfg.save()?;
+                    println!("saved {} = {}", field, value);
+                }
+                _ => anyhow::bail!("usage: jukebox config set <field> <value>"),
             }
         }
         Cmd::Play => {
-            let cfg = cli::ensure_config()?;
+            let cfg = cli::ensure_config_with(args.source, args.filtered)?;
             let cat_path = cfg.filtered_dir.join("catalog.json");
             // A missing/empty catalog means the user hasn't run `jukebox sync`
             // yet (or the last sync indexed 0 tracks). Surface a clear recovery
@@ -170,8 +201,14 @@ fn main() -> anyhow::Result<()> {
                 // focused pane + next-id counter. Falls back to the
                 // default single- Artists-pane workspace if absent
                 // (fresh install or schema migration).
-                if let Some(dto) = layout.pane_workspace {
+                if let Some(dto) = layout.windows {
+                    app.windows = dto.into();
+                    // Sync app.pane_workspace to the active window's workspace.
+                    app.pane_workspace = app.windows.active().pane_workspace.clone();
+                } else if let Some(dto) = layout.pane_workspace {
+                    // Backward compat: old state without windows field.
                     app.pane_workspace = dto.into();
+                    app.windows.slots[0].as_mut().unwrap().pane_workspace = app.pane_workspace.clone();
                 }
                 // RC11-DEF-014: restore the last-played track + position so a
                 // "resume" hint can show and `resume_last()` (R / Enter on the
@@ -433,7 +470,9 @@ fn main() -> anyhow::Result<()> {
                 pane_workspace: Some(&crate::tui::pane::persistence::PaneWorkspaceDto::from(
                     &app.pane_workspace,
                 )),
-                windows: None,
+                windows: Some(&crate::tui::pane::persistence::WindowsDto::from(
+                    &app.windows,
+                )),
             });
             let _ = state::save_playlists(&app.playlists);
             let _ = state::save_command_history(&app.command_history);
@@ -446,7 +485,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Cmd::Sync => {
-            let cfg = cli::ensure_config()?;
+            let cfg = cli::ensure_config_with(args.source, args.filtered)?;
             let script =
                 std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/standardize.sh");
             // Fall back to a sibling-of-binary location if running installed.

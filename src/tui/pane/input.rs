@@ -172,7 +172,7 @@ fn any_other_pane_has_module(ws: &PaneWorkspace, module: ModuleId, exclude: Pane
         .any(|p| p.pane_id != exclude && p.module_id == module)
 }
 
-fn module_to_view(module: ModuleId) -> Option<crate::tui::app::View> {
+pub fn module_to_view(module: ModuleId) -> Option<crate::tui::app::View> {
     match module {
         ModuleId::Artists => Some(crate::tui::app::View::Artists),
         ModuleId::Playlists => Some(crate::tui::app::View::Playlists),
@@ -189,7 +189,7 @@ fn module_to_view(module: ModuleId) -> Option<crate::tui::app::View> {
     }
 }
 
-fn module_to_yt_tab(module: ModuleId) -> Option<crate::tui::app::YtTab> {
+pub fn module_to_yt_tab(module: ModuleId) -> Option<crate::tui::app::YtTab> {
     match module {
         ModuleId::YtHome => Some(crate::tui::app::YtTab::Home),
         ModuleId::YtLibrary | ModuleId::Youtube => Some(crate::tui::app::YtTab::Library),
@@ -282,6 +282,13 @@ pub fn handle_pane_edit_key(app: &mut App, key: KeyEvent) -> bool {
                 "player bar shown"
             };
             app.set_status_toast(msg.into());
+            return true;
+        }
+        // `A` (capital) toggles the album-art panel (mirrors the normal-mode
+        // keymap action `ArtworkToggle`). Kept here so pane-edit users see the
+        // same toggle without leaving edit mode.
+        KeyCode::Char('A') => {
+            app.toggle_artwork();
             return true;
         }
         _ => {}

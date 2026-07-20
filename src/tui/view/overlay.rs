@@ -114,6 +114,9 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
         Overlay::Keybindings { cursor, capturing } => {
             render_keybindings_overlay(f, area, app, cursor, capturing)
         }
+        Overlay::WindowManager { .. } => {
+            // Wired up in a later task — render nothing for now.
+        }
     }
 }
 
@@ -973,6 +976,10 @@ pub fn help_lines_with_keymap(
         ),
         entry("P", "toggle big player bar (needs 100x30+)"),
         entry("T", "toggle track-list cards (needs 140 cols+)"),
+        entry(
+            &keys(Action::ArtworkToggle, "A"),
+            "toggle album art (wide deck, color)",
+        ),
         sep(),
         section("Discover"),
         entry("s", "instant random track"),

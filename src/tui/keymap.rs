@@ -76,6 +76,20 @@ pub enum Action {
     SearchOpen,
     #[serde(rename = "command.open")]
     CommandOpen,
+    #[serde(rename = "artwork.toggle")]
+    ArtworkToggle,
+    #[serde(rename = "window.manager.open")]
+    WindowManagerOpen,
+    #[serde(rename = "navigation.window_5")]
+    NavigationWindow5,
+    #[serde(rename = "navigation.window_6")]
+    NavigationWindow6,
+    #[serde(rename = "navigation.window_7")]
+    NavigationWindow7,
+    #[serde(rename = "navigation.window_8")]
+    NavigationWindow8,
+    #[serde(rename = "navigation.window_9")]
+    NavigationWindow9,
 }
 
 impl Action {
@@ -114,6 +128,13 @@ impl Action {
             Action::HelpOpen => "help.open",
             Action::SearchOpen => "search.open",
             Action::CommandOpen => "command.open",
+            Action::ArtworkToggle => "artwork.toggle",
+            Action::WindowManagerOpen => "window.manager.open",
+            Action::NavigationWindow5 => "navigation.window_5",
+            Action::NavigationWindow6 => "navigation.window_6",
+            Action::NavigationWindow7 => "navigation.window_7",
+            Action::NavigationWindow8 => "navigation.window_8",
+            Action::NavigationWindow9 => "navigation.window_9",
         }
     }
 
@@ -151,6 +172,13 @@ impl Action {
             Action::HelpOpen,
             Action::SearchOpen,
             Action::CommandOpen,
+            Action::ArtworkToggle,
+            Action::WindowManagerOpen,
+            Action::NavigationWindow5,
+            Action::NavigationWindow6,
+            Action::NavigationWindow7,
+            Action::NavigationWindow8,
+            Action::NavigationWindow9,
         ]
     }
 }
@@ -191,6 +219,94 @@ pub struct TuiPreferences {
     pub pane_status_line_visible: bool,
 }
 
+/// Artwork settings — all configurable via `tui.yaml` so nothing is hardcoded.
+/// Defaults match the original implementation (16×16 px, `cover.jpg` +
+/// `folder.*` + `album.*` candidates, YouTube `hqdefault` thumbnails).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArtworkConfig {
+    #[serde(default = "default_art_width")]
+    pub width: u32,
+    #[serde(default = "default_art_height")]
+    pub height: u32,
+    #[serde(default = "default_cover_names")]
+    pub cover_names: Vec<String>,
+    #[serde(default = "default_yt_quality")]
+    pub youtube_thumbnail_quality: String,
+    /// Use the Kitty Graphics Protocol for full-resolution inline images
+    /// when the terminal supports it. Falls back to half-block pixel art.
+    #[serde(default = "default_true")]
+    pub kitty: bool,
+    /// Resolution for Kitty graphics (full-res inline image). Album covers
+    /// are square so width == height. 300×300 is a good default — crisp
+    /// on high-DPI displays without huge escape-sequence payloads.
+    #[serde(default = "default_kitty_width")]
+    pub kitty_width: u32,
+    #[serde(default = "default_kitty_height")]
+    pub kitty_height: u32,
+    /// On-screen height (in terminal cells) for the Kitty image placement.
+    /// The width is computed from the source image's aspect ratio so a
+    /// square cover stays square: `cols = ceil(kitty_rows * (src_w / src_h) * 2)`
+    /// where the `* 2` accounts for cells being ~2× taller than wide. Default
+    /// 8 rows produces a ~16×8 on-screen region for a square cover. Increase
+    /// for a larger image; the width follows automatically.
+    #[serde(default = "default_kitty_row")]
+    pub kitty_rows: u16,
+}
+
+fn default_true() -> bool {
+    true
+}
+fn default_kitty_width() -> u32 {
+    300
+}
+fn default_kitty_height() -> u32 {
+    300
+}
+fn default_kitty_row() -> u16 {
+    8
+}
+
+fn default_art_width() -> u32 {
+    16
+}
+fn default_art_height() -> u32 {
+    16
+}
+fn default_cover_names() -> Vec<String> {
+    vec![
+        "cover.jpg".into(),
+        "cover.jpeg".into(),
+        "cover.png".into(),
+        "folder.jpg".into(),
+        "folder.jpeg".into(),
+        "folder.png".into(),
+        "album.jpg".into(),
+        "album.jpeg".into(),
+        "album.png".into(),
+        "albumart.jpg".into(),
+        "albumart.jpeg".into(),
+        "albumart.png".into(),
+    ]
+}
+fn default_yt_quality() -> String {
+    "hqdefault".into()
+}
+
+impl Default for ArtworkConfig {
+    fn default() -> Self {
+        Self {
+            width: default_art_width(),
+            height: default_art_height(),
+            cover_names: default_cover_names(),
+            youtube_thumbnail_quality: default_yt_quality(),
+            kitty: default_true(),
+            kitty_width: default_kitty_width(),
+            kitty_height: default_kitty_height(),
+            kitty_rows: default_kitty_row(),
+        }
+    }
+}
+
 impl Default for TuiPreferences {
     fn default() -> Self {
         Self {
@@ -206,6 +322,8 @@ pub struct TuiConfig {
     pub version: u32,
     #[serde(default)]
     pub ui: TuiPreferences,
+    #[serde(default)]
+    pub artwork: ArtworkConfig,
     #[serde(default)]
     pub keybindings: BTreeMap<String, Vec<String>>,
 }
@@ -318,6 +436,13 @@ impl Keymap {
             Action::HelpOpen,
             Action::SearchOpen,
             Action::CommandOpen,
+            Action::ArtworkToggle,
+            Action::WindowManagerOpen,
+            Action::NavigationWindow5,
+            Action::NavigationWindow6,
+            Action::NavigationWindow7,
+            Action::NavigationWindow8,
+            Action::NavigationWindow9,
         ] {
             let keys = if let Some(keys) = config.keybindings.get(action.label()) {
                 keys

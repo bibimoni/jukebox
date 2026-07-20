@@ -3,6 +3,14 @@ ui:
   sidebar_visible: true
   player_bar_hidden: false
   pane_status_line_visible: true
+artwork:
+  width: 16
+  height: 16
+  cover_names: ["cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "folder.jpeg", "folder.png", "album.jpg", "album.jpeg", "album.png", "albumart.jpg", "albumart.jpeg", "albumart.png"]
+  youtube_thumbnail_quality: "hqdefault"
+  kitty: true
+  kitty_width: 300
+  kitty_height: 300
 keybindings:
   pane.prefix: ["Ctrl+w"]
   pane.edit.toggle: ["E"]
@@ -10,12 +18,16 @@ keybindings:
   pane.focus_down: ["Alt+j"]
   pane.focus_up: ["Alt+k"]
   pane.focus_right: ["Alt+l"]
-  pane.cycle_next: ["Tab"]
-  pane.cycle_prev: ["Shift+Tab"]
   navigation.view_artists: ["1"]
   navigation.view_playlists: ["2"]
   navigation.view_queue: ["3"]
   navigation.view_youtube: ["4"]
+  navigation.window_5: ["5"]
+  navigation.window_6: ["6"]
+  navigation.window_7: ["7"]
+  navigation.window_8: ["8"]
+  navigation.window_9: ["9"]
+  window.manager.open: ["W"]
   navigation.view_cycle_next: ["Tab"]
   navigation.view_cycle_prev: ["Shift+Tab"]
   playback.play_selected: ["Enter"]
@@ -37,3 +49,6 @@ keybindings:
   help.open: ["?"]
   search.open: ["/"]
   command.open: [":"]
+  artwork.toggle: ["A"]
+windows:
+  builtin_split_enabled: true

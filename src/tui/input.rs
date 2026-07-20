@@ -681,6 +681,19 @@ fn dispatch_keymap_action(app: &mut App, key: KeyEvent) -> bool {
             });
             true
         }
+        Action::ArtworkToggle => {
+            app.toggle_artwork();
+            true
+        }
+        Action::WindowManagerOpen
+        | Action::NavigationWindow5
+        | Action::NavigationWindow6
+        | Action::NavigationWindow7
+        | Action::NavigationWindow8
+        | Action::NavigationWindow9 => {
+            // Wired up in a later task (window manager overlay).
+            false
+        }
     }
 }
 
@@ -1983,6 +1996,10 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent) {
                 }
             }
             app.overlay = Some(Overlay::Keybindings { cursor, capturing });
+        }
+        Some(overlay @ Overlay::WindowManager { .. }) => {
+            // Wired up in a later task — put the overlay back unmodified.
+            app.overlay = Some(overlay);
         }
         None => {}
     }
