@@ -238,6 +238,11 @@ pub enum ResizeError {
 /// The pane workspace. Owned by `App` as `app.pane_workspace`. All layout
 /// mutation goes through methods on this struct; the render layer reads
 /// `root` + `focused_pane` + `mode` and never mutates them.
+///
+/// `Clone` + `Debug` only — NOT `Serialize`/`Deserialize`. Serialization
+/// goes through [`crate::tui::pane::persistence::PaneWorkspaceDto`] so the
+/// `next_id` counter + `focused_pane` can be validated/repaired on load.
+#[derive(Clone, Debug)]
 pub struct PaneWorkspace {
     /// Root of the split tree. Always non-empty.
     pub root: PaneNode,
