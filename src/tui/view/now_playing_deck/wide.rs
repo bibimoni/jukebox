@@ -9,15 +9,17 @@
 //!
 //! ```text
 //! ╭─ ▶ NOW PLAYING ──────────────────────────────┬─ UP NEXT ───────╮
-//! │  Track title                                  │  Queue is empty │
-//! │  Artist                                       │                │
-//! │  Album                                        │  [Q] Open queue │
-//! │  ▶ PLAYING  [Space] Pause                     │                │
-//! │  0:00  ━━━━━━━━━━━━●──────────  --:--         │                │
-//! │  [←] Previous  [Space] Pause  [→] Next  Vol… │                │
-//! │  Shuffle: Random  Repeat: One  Continue: Off │                │
-//! │  YOUTUBE · ● Connected                        │                │
-//! ╰───────────────────────────────────────────────┴────────────────╯
+//! │  ┌──────────┐  Track title                      │  Queue is empty │
+//! │  │          │  Artist                           │  [Q] Open queue │
+//! │  │ ART      │  Album                            │                 │
+//! │  │          │  24-bit · 96 kHz                  │                 │
+//! │  └──────────┘                                    │                 │
+//! │  ▶ PLAYING  [Space] Pause                       │                 │
+//! │  0:00  ━━━━━━━━━━━━●──────────  --:--           │                 │
+//! │  [←] Previous  [Space] Pause  [→] Next  Vol…     │                 │
+//! │  Shuffle: Random  Repeat: One  Continue: Off   │                 │
+//! │  YOUTUBE · ● Connected                          │                 │
+//! ╰─────────────────────────────────────────────────┴─────────────────╯
 //! ```
 //!
 //! ## Transparency
@@ -63,6 +65,27 @@ pub fn render_wide(f: &mut Frame, area: Rect, app: &App, focused: bool) {
     let inner = outer.inner(area);
     f.render_widget(outer, area);
 
+    // Optional album-art box (top-left of the metadata column). Only carved
+    // when the user has toggled art on (`A`) AND a decoded artwork is loaded
+    // AND the terminal is in color + non-ASCII mode. The art is a small box
+    // sitting in the top-left; the metadata (artist/title/album/quality) is
+    // rendered to its right in the same horizontal band. Everything else
+    // (state, progress, controls, modes, source status) flows full-width
+    // below the art+metadata band. In Kitty mode, the area is reserved but
+    // half-block cells are NOT written (the Kitty escape sequence is written
+    // post-render by the event loop).
+    let show_art = crate::tui::view::now_playing_deck::art::should_render(app);
+    let is_kitty = crate::tui::view::now_playing_deck::art::use_kitty(app);
+    let art_cols = crate::tui::view::now_playing_deck::art::art_panel_cols(app);
+    let art_rows = crate::tui::view::now_playing_deck::art::art_panel_rows(app);
+    // The metadata component needs 4 rows (title/artist/album/quality). The
+    // top band is the taller of the art and metadata so neither is clipped.
+    let top_band_h = if show_art { art_rows.max(4) } else { 4 };
+    // Store the art panel Rect on App so the event loop can place the Kitty
+    // graphics escape sequence after the frame is drawn. Cell gives interior
+    // mutability (the render path takes &App, not &mut App).
+    let mut art_area = Rect::ZERO;
+
     // Inner split: metadata (left, flex) + Up Next (right, 30 cols).
     let up_next_w = 30u16;
     let cols = Layout::default()
@@ -87,8 +110,66 @@ pub fn render_wide(f: &mut Frame, area: Rect, app: &App, focused: bool) {
     render_up_next_header(f, area, cols[1].x, &theme);
     render_up_next_column(f, up_next_inner, app);
 
-    // Metadata column (left). Stack the rows.
-    render_metadata_column(f, cols[0], app);
+    // Metadata column (left). When art is shown, the top band is split
+    // horizontally into [art | metadata]; below the band, the remaining
+    // rows (state/progress/controls/modes/source) take the full width.
+    let meta_col = cols[0];
+    if show_art && meta_col.width > art_cols + 2 {
+        // Vertical: top band (art+metadata) + the rest.
+        let v_rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(top_band_h),
+                Constraint::Length(1), // state
+                Constraint::Length(1), // progress
+                Constraint::Length(1), // controls + volume
+                Constraint::Length(1), // modes
+                Constraint::Length(1), // source status
+                Constraint::Min(0),    // trailing space
+            ])
+            .split(meta_col);
+        // Horizontal: art (fixed) + metadata (flex).
+        let h_cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(art_cols), Constraint::Min(20)])
+            .split(v_rows[0]);
+        art_area = Rect::new(h_cols[0].x, h_cols[0].y, h_cols[0].width, h_cols[0].height);
+        if !is_kitty {
+            if let Some(art) = &app.artwork {
+                crate::tui::view::now_playing_deck::art::render_art(f, art_area, art);
+            }
+        }
+        metadata::render_metadata(f, h_cols[1], app);
+        state::render_state(f, v_rows[1], app);
+        progress::render_progress_bar(f, v_rows[2], app);
+        controls::render_controls(f, v_rows[3], app);
+        modes::render_modes(f, v_rows[4], app);
+        source_status::render_source_status(f, v_rows[5], app);
+    } else {
+        // No art: original full-width stack.
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(4), // metadata (artist/title/album/quality)
+                Constraint::Length(1), // playback state
+                Constraint::Length(1), // progress
+                Constraint::Length(1), // controls + volume
+                Constraint::Length(1), // modes
+                Constraint::Length(1), // source status
+                Constraint::Min(0),    // trailing space
+            ])
+            .split(meta_col);
+
+        metadata::render_metadata(f, rows[0], app);
+        state::render_state(f, rows[1], app);
+        progress::render_progress_bar(f, rows[2], app);
+        controls::render_controls(f, rows[3], app);
+        modes::render_modes(f, rows[4], app);
+        source_status::render_source_status(f, rows[5], app);
+    }
+
+    app.art_panel_rect
+        .set(if show_art { Some(art_area) } else { None });
 }
 
 fn render_up_next_header(f: &mut Frame, area: Rect, divider_x: u16, theme: &Theme) {
@@ -116,34 +197,6 @@ fn render_up_next_header(f: &mut Frame, area: Rect, divider_x: u16, theme: &Them
         Paragraph::new(Span::styled(bottom, theme.pane_border(false, false))),
         Rect::new(divider_x, area.bottom().saturating_sub(1), 1, 1),
     );
-}
-
-/// Render the metadata column (the left side of the wide layout).
-fn render_metadata_column(f: &mut Frame, area: Rect, app: &App) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    // Reserve rows for metadata, explicit state, progress, controls, modes,
-    // and subdued source status.
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(4), // metadata (artist/title/album/quality)
-            Constraint::Length(1), // playback state
-            Constraint::Length(1), // progress
-            Constraint::Length(1), // controls + volume
-            Constraint::Length(1), // modes
-            Constraint::Length(1), // source status
-            Constraint::Min(0),    // trailing space
-        ])
-        .split(area);
-
-    metadata::render_metadata(f, rows[0], app);
-    state::render_state(f, rows[1], app);
-    progress::render_progress_bar(f, rows[2], app);
-    controls::render_controls(f, rows[3], app);
-    modes::render_modes(f, rows[4], app);
-    source_status::render_source_status(f, rows[5], app);
 }
 
 /// Render the Up Next column (the right side of the wide layout).

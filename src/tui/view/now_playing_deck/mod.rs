@@ -27,6 +27,7 @@
 //! - [`spinner`] — shared spinner frames + `is_buffering`.
 //! - [`theme`] — `PlayerTheme` struct of pre-computed semantic `Style`s.
 
+pub mod art;
 pub mod compact;
 pub mod controls;
 pub mod medium;

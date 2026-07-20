@@ -41,8 +41,15 @@ read_cfg() { # <key> <default>
   else echo "$2"; fi
 }
 
-[[ -z "$SOURCE" ]] && SOURCE="${LOSSLESS_SOURCE:-$(read_cfg source_dir "$HOME/Music/lossless")}"
-[[ -z "$OUT" ]]    && OUT="${LOSSLESS_FILTERED:-$(read_cfg filtered_dir "$HOME/Music/filtered_lossless")}"
+# Resolve source/out from: CLI args → env vars → config.yaml (via yq) →
+# hardcoded defaults. The defaults MUST match the Rust constants in
+# src/config.rs (DEFAULT_SOURCE_DIR_NAME / DEFAULT_FILTERED_DIR_NAME) so
+# `jukebox sync` and `jukebox` (first-run) agree on where the library lives.
+# The actual paths are fully configurable via config.yaml's source_dir /
+# filtered_dir; these are only the last-resort fallbacks. No "Music"
+# parent is assumed — the library can live directly under $HOME.
+[[ -z "$SOURCE" ]] && SOURCE="${LOSSLESS_SOURCE:-$(read_cfg source_dir "$HOME/lossless")}"
+[[ -z "$OUT" ]]    && OUT="${LOSSLESS_FILTERED:-$(read_cfg filtered_dir "$HOME/filtered_lossless")}"
 
 # --- guards ---
 [[ -d "$SOURCE" ]] || { echo "source dir not found: $SOURCE" >&2; exit 1; }

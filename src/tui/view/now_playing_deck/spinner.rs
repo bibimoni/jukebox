@@ -32,7 +32,22 @@ pub fn spinner_glyph(app: &App) -> &'static str {
 /// True when a YouTube track is being resolved (cold miss, `pending_play`
 /// set) or loaded but not yet playing while a resolve is in flight.
 /// Mirrors `player_bar::is_buffering` (`player_bar.rs:140`).
+///
+/// Source-aware: a LOCAL track is never "buffering" — local files resolve
+/// synchronously, so a paused local track must NOT show "RESOLVING / Finding
+/// the stream…" just because the YouTube session happens to be resolving
+/// something unrelated (e.g. a premium preload of an upcoming YT track in a
+/// mixed-mode queue). Only `pending_play` (a pending remote cold-miss swap)
+/// or a Remote `now_playing` that isn't playing yet while the session
+/// resolves counts as buffering.
 pub fn is_buffering(app: &App) -> bool {
-    app.pending_play.is_some()
-        || (app.now_playing.is_some() && !app.player.is_playing() && app.is_resolving())
+    if app.pending_play.is_some() {
+        return true;
+    }
+    // A local track is never buffering, regardless of session state.
+    matches!(
+        app.now_playing,
+        Some(crate::source::TrackSource::Remote { .. })
+    ) && !app.player.is_playing()
+        && app.is_resolving()
 }

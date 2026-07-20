@@ -137,9 +137,19 @@ fn spinner_glyph(app: &App) -> &'static str {
 /// flight. Drives the `[BUFFERING]` state label and the "Buffering [title]…"
 /// now-playing slot so a cold-start pick (now_playing still None for the
 /// ~1.3s resolve) doesn't read as `[STOPPED] — nothing playing —`.
+///
+/// Source-aware: a LOCAL track is never "buffering" — local files resolve
+/// synchronously, so a paused local track must NOT show `[BUFFERING]` just
+/// because the YouTube session happens to be resolving something unrelated.
 fn is_buffering(app: &App) -> bool {
-    app.pending_play.is_some()
-        || (app.now_playing.is_some() && !app.player.is_playing() && app.is_resolving())
+    if app.pending_play.is_some() {
+        return true;
+    }
+    matches!(
+        app.now_playing,
+        Some(crate::source::TrackSource::Remote { .. })
+    ) && !app.player.is_playing()
+        && app.is_resolving()
 }
 
 /// RC11-DEF-015: the title of the pending (cold-miss) YouTube track, if it's

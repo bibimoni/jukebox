@@ -108,6 +108,13 @@ pub struct PlayerBarState {
     /// visible. Toggled by `pane::input::handle_prefix_key` /
     /// `handle_pane_edit_key` on `S`.
     pub hidden: bool,
+    /// True when the user has enabled the album-art panel via `A`
+    /// (off by default per RC19-D15; the spec says "do not make graphics
+    /// protocol support mandatory"). When true, the wide Now Playing deck
+    /// carves a left column for the half-block pixel-art cover (local
+    /// `cover.jpg` or YouTube thumbnail). No-op in ASCII/no-color mode
+    /// and at compact/minimal breakpoints (not enough room).
+    pub artwork_enabled: bool,
 }
 
 impl PlayerBarState {
@@ -857,7 +864,16 @@ fn build_yt_state_line(app: &App, theme: &Theme) -> Line<'static> {
     let dim = theme.status_description();
     let nc = crate::tui::view::theme::no_color();
 
-    // Transient toast takes precedence (same as footer).
+    if let Some(msg) = &app.toast {
+        let style = if nc {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.success)
+        };
+        return Line::from(Span::styled(msg.clone(), style));
+    }
+
+    // Status-bar toast takes precedence over persistent YouTube state.
     if let Some(msg) = &app.status_toast {
         let style = if nc {
             Style::default().add_modifier(Modifier::BOLD)

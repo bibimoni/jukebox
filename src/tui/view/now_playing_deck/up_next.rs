@@ -41,6 +41,22 @@ pub fn build_up_next_line(app: &App, theme: &Theme, width: usize) -> Line<'stati
     let key_style = Style::default().fg(theme.text_muted);
     let value_style = Style::default().fg(theme.text).add_modifier(Modifier::BOLD);
 
+    if let Some(toast) = &app.toast {
+        let prefix = "Status: ";
+        let prefix_w = crate::tui::view::theme::disp_width(prefix);
+        let value =
+            crate::tui::view::player_bar::truncate_title(toast, width.saturating_sub(prefix_w));
+        return Line::from(vec![
+            Span::styled(prefix.to_string(), key_style),
+            Span::styled(
+                value,
+                Style::default()
+                    .fg(theme.success)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]);
+    }
+
     // "Up next: " prefix (8 cols).
     let prefix = "Up next: ";
     let prefix_w = crate::tui::view::theme::disp_width(prefix);

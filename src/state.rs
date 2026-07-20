@@ -1,7 +1,7 @@
 //! Persistent UI state across sessions, backed by a small SQLite database.
 //!
 //! Right now this stores only the last-focused pane (Artists / Search / Queue)
-//! so the TUI reopens where you left it. The DB lives next to `config.yml` in
+//! so the TUI reopens where you left it. The DB lives next to `config.yaml` in
 //! the config dir. `clear()` wipes the saved state so the next launch defaults
 //! to the Artists pane.
 
@@ -19,7 +19,7 @@ pub const QUEUE: &str = "queue";
 /// Resolve the state DB path: `~/.config/jukebox/state.db`. Honors
 /// `$XDG_CONFIG_HOME`, else falls back to `~/.config` (via `dirs::home_dir`,
 /// NOT `dirs::config_dir` which returns `~/Library/Application Support` on
-/// macOS — the user's config.yml is at `~/.config/jukebox/` and all state
+/// macOS — the user's config is at `~/.config/jukebox/` and all state
 /// should live alongside it).
 ///
 /// The `/tmp/.config` fallback is acceptable here: `state.db` stores only UI

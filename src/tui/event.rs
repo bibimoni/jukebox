@@ -32,6 +32,7 @@ use crossterm::{execute, queue};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
+use crate::artwork::kitty as kitty_gfx;
 use crate::audio::{restore_output_format, CapturedFormat};
 use crate::tui::app::App;
 use crate::tui::{input, view};
@@ -40,6 +41,11 @@ use crate::tui::{input, view};
 /// lightly when there's no input, short enough that `track_ended` polls and
 /// SIGTSTP/SIGCONT flags are checked at a responsive cadence.
 const POLL_TIMEOUT_MS: u64 = 150;
+
+/// How often to poll tmux for pane-active state. Spawning the tmux subprocess
+/// on every tick (~6.7 Hz) is wasteful; once a second is responsive enough
+/// for the user-visible "image clears when I switch panes" behavior.
+const PANE_ACTIVE_POLL_MS: u64 = 1000;
 
 /// Global slot holding the captured CoreAudio format, so the panic hook (which
 /// has no closure capture of `run`'s locals) can restore it. Set once at the
@@ -69,8 +75,14 @@ impl Drop for TerminalGuard {
 }
 
 /// Disable mouse capture, leave alt screen, disable raw mode, restore cursor.
+/// Also clears any placed Kitty image so it doesn't linger on the terminal
+/// after we leave the alt screen (the image bypasses tmux and persists
+/// across alt-screen exits when written directly to the client pty).
 fn cleanup_terminal() -> Result<()> {
     let mut stdout = std::io::stdout();
+    // Best-effort Kitty image clear. Ignored when Kitty isn't detected or
+    // when no image was placed — `write_kitty_clear` is a no-op in those cases.
+    let _ = kitty_gfx::write_kitty_clear(&mut stdout);
     queue!(stdout, crossterm::event::DisableMouseCapture)?;
     queue!(stdout, LeaveAlternateScreen)?;
     let _ = disable_raw_mode();
@@ -363,28 +375,71 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
     let mut terminal = Terminal::new(backend).context("building ratatui terminal")?;
     terminal.clear()?;
 
+    // Query the terminal's cell pixel size via `\x1b[16t` so the art panel
+    // width matches what Kitty actually renders (no gap when the font's
+    // cell aspect isn't 2:1). Done after raw mode + alt screen + clear so
+    // the response isn't line-buffered and the screen is clean. Must be
+    // before the event loop starts polling (response bytes are consumed
+    // here so they don't confuse crossterm's event parser).
+    if kitty_gfx::is_kitty() || app.keymap.config.artwork.kitty {
+        let cell = kitty_gfx::query_cell_size();
+        kitty_gfx::set_cached_cell_size(cell);
+    }
+
     // Force an initial draw so the screen isn't blank for the first poll tick.
     terminal.draw(|f| view::layout::draw(f, app))?;
+    // No image placed yet on the first draw; `image_placed` (declared below)
+    // starts false and the loop's first tick will place it if art is showing.
+    // For the pre-loop draw we pass `false` and discard the result.
+    let _ = write_kitty_after_draw(app, false, None, None)?;
 
     // Last yt_error value we logged, so the loop only writes a log line when
     // the error CHANGES (not every tick). Lives across iterations; reset to
     // None would re-log a persistent error ~6.7×/s.
     let mut last_logged_error: Option<String> = None;
 
+    // tmux pane-active state. When our pane is no longer active (user
+    // switched panes), we clear the Kitty image and skip writing new ones
+    // until the pane becomes active again — otherwise the direct-to-pty
+    // write would overlay the now-active pane with a stale image.
+    let mut pane_active = kitty_gfx::tmux_pane_active();
+    let mut last_pane_check = std::time::Instant::now();
+    // Whether a Kitty image is currently placed on the terminal. Tracked
+    // across ticks so we only clear when an image is actually on screen
+    // (avoids spawning the tmux pty write every tick for a no-op clear).
+    let mut image_placed = false;
+    // The last rect we placed a Kitty image at. When the rect changes
+    // (resize, layout shift, track change), we clear the old image before
+    // placing the new one — a backup to the resize handler that catches
+    // ALL rect changes, not just explicit resize events.
+    let mut last_placed_rect: Option<ratatui::layout::Rect> = None;
+    // Pointer identity of the last PNG we placed. The PNG Vec is reallocated
+    // on every track/cover change, so a pointer mismatch means the art
+    // changed and we need to re-transmit. Cheap to check (one `as usize`).
+    let mut last_png_ptr: Option<usize> = None;
+
     while !app.should_quit {
         // Drain the SIGCONT redraw flag.
         if NEED_REDRAW.swap(false, Ordering::SeqCst) {
             terminal.clear()?;
             terminal.draw(|f| view::layout::draw(f, app))?;
+            let (p, r, pp) =
+                write_kitty_after_draw(app, image_placed, last_placed_rect, last_png_ptr)?;
+            image_placed = p;
+            last_placed_rect = r;
+            last_png_ptr = pp;
         }
 
         // Drain the SIGTSTP suspend request.
         if SIGTSTP_RECEIVED.swap(false, Ordering::SeqCst) {
             handle_sigtstp()?;
-            // After resume, the backend's stdout is back in alt screen; force a
-            // full redraw on the next iteration.
             terminal.clear()?;
             terminal.draw(|f| view::layout::draw(f, app))?;
+            let (p, r, pp) =
+                write_kitty_after_draw(app, image_placed, last_placed_rect, last_png_ptr)?;
+            image_placed = p;
+            last_placed_rect = r;
+            last_png_ptr = pp;
             continue;
         }
 
@@ -410,7 +465,37 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
             }
         }
 
+        // Poll tmux for pane-active state every ~1s. When our pane is no
+        // longer active, clear the Kitty image so it doesn't overlay the
+        // now-active pane. We keep the previous pane_active value across
+        // ticks so we only clear on the true→false transition.
+        let now = std::time::Instant::now();
+        if now.duration_since(last_pane_check).as_millis() as u64 >= PANE_ACTIVE_POLL_MS {
+            pane_active = kitty_gfx::tmux_pane_active();
+            last_pane_check = now;
+        }
+
+        // Always draw the ratatui UI so internal state stays current. The
+        // draw goes to our pane's pty (invisible to the user when our pane
+        // is not active) — cheap, and keeps the buffer ready for when the
+        // user switches back.
         terminal.draw(|f| view::layout::draw(f, app))?;
+
+        if !pane_active {
+            if image_placed {
+                let mut stdout = std::io::stdout();
+                let _ = kitty_gfx::write_kitty_clear(&mut stdout);
+                image_placed = false;
+                last_placed_rect = None;
+                last_png_ptr = None;
+            }
+        } else {
+            let (p, r, pp) =
+                write_kitty_after_draw(app, image_placed, last_placed_rect, last_png_ptr)?;
+            image_placed = p;
+            last_placed_rect = r;
+            last_png_ptr = pp;
+        }
 
         if event::poll(std::time::Duration::from_millis(POLL_TIMEOUT_MS))? {
             match event::read()? {
@@ -425,8 +510,27 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
                 }
                 Event::Mouse(m) => input::handle_mouse(app, m),
                 Event::Resize(_, _) => {
-                    // ratatui auto-handles via Terminal::draw on the next loop
-                    // iteration; nothing to do here.
+                    // Clear any placed Kitty image so it doesn't linger at
+                    // the old position after the layout changes.
+                    if image_placed {
+                        let mut stdout = std::io::stdout();
+                        let _ = kitty_gfx::write_kitty_clear(&mut stdout);
+                        image_placed = false;
+                        last_placed_rect = None;
+                        last_png_ptr = None;
+                    }
+                    // Force a full terminal redraw at the new size. Without
+                    // this, ratatui's diff-based draw might skip cells that
+                    // didn't change in the text buffer but had a Kitty image
+                    // overlay on them — leaving stale content at the old
+                    // image position.
+                    let _ = terminal.clear();
+                    // NOTE: we do NOT re-query cell size here. The cell pixel
+                    // size only changes when the font size changes (a Kitty
+                    // action), not on pane/window resize. Querying here
+                    // would block-read from stdin (the pane PTY), which is
+                    // the same fd crossterm uses for events — that corrupts
+                    // the event stream and swallows the resize event.
                 }
                 _ => {}
             }
@@ -440,6 +544,15 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
     // here makes the success-path restore explicit and testable).
     cleanup_audio();
 
+    // Clear any placed Kitty image so it doesn't linger on the terminal
+    // after we leave the alt screen. The Kitty image was written via a
+    // direct-to-pty bypass (when in tmux), so it persists across alt-screen
+    // exits — explicit clear is required.
+    if image_placed {
+        let mut stdout = std::io::stdout();
+        let _ = kitty_gfx::write_kitty_clear(&mut stdout);
+    }
+
     Ok(())
 }
 
@@ -448,4 +561,66 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
 /// disambiguation (e.g. treating release events) lives in one place.
 fn handle_key_event(app: &mut App, k: KeyEvent) {
     input::handle_key(app, k);
+}
+
+/// Write the Kitty Graphics Protocol escape sequence for the album art panel
+/// after `terminal.draw()` flushes the ratatui buffer. Called after every
+/// draw in the event loop. When Kitty is not detected or art is not showing,
+/// sends a "delete all images" command so a previously-placed image doesn't
+/// linger when the user toggles art off or switches to a track without cover.
+///
+/// Returns `(placed, rect, png_ptr)` so the caller can skip the expensive
+/// PNG re-transmit on the next tick when nothing changed. The image is only
+/// (re-)written when:
+/// - No image is currently placed (first placement, or after a clear).
+/// - The art panel rect changed (resize, layout shift).
+/// - The artwork PNG changed (track/cover change — detected by pointer).
+fn write_kitty_after_draw(
+    app: &App,
+    was_placed: bool,
+    last_rect: Option<ratatui::layout::Rect>,
+    last_png_ptr: Option<usize>,
+) -> Result<(bool, Option<ratatui::layout::Rect>, Option<usize>)> {
+    let use_kitty = app.keymap.config.artwork.kitty || kitty_gfx::is_kitty();
+    if !use_kitty {
+        return Ok((false, None, None));
+    }
+    let mut stdout = std::io::stdout();
+    match (app.art_panel_rect.get(), &app.artwork_png, &app.artwork) {
+        (Some(rect), Some(png), Some(art)) => {
+            let png_ptr = png.as_ptr() as usize;
+            let rect_changed = last_rect.is_some() && last_rect != Some(rect);
+            let png_changed = last_png_ptr.is_some() && last_png_ptr != Some(png_ptr);
+            // Skip the expensive PNG re-transmit when nothing changed.
+            // The image is already on screen at the right place — no-op.
+            if was_placed && !rect_changed && !png_changed {
+                return Ok((true, Some(rect), Some(png_ptr)));
+            }
+            // If the rect changed (resize, layout shift, track change), clear
+            // the old image before placing the new one. This catches ALL
+            // cases — not just explicit resize events — so a stale image
+            // can never survive a layout change.
+            if was_placed && rect_changed {
+                kitty_gfx::write_kitty_clear(&mut stdout)?;
+            }
+            kitty_gfx::write_kitty_image(
+                &mut stdout,
+                png,
+                art.width,
+                art.height,
+                rect.x,
+                rect.y,
+                rect.height,
+            )?;
+            Ok((true, Some(rect), Some(png_ptr)))
+        }
+        _ => {
+            // No art to place: clear a previously-placed image so it doesn't
+            // linger when the user toggles art off / loads a no-cover track.
+            if was_placed {
+                kitty_gfx::write_kitty_clear(&mut stdout)?;
+            }
+            Ok((false, None, None))
+        }
+    }
 }
