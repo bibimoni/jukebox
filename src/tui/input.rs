@@ -565,22 +565,10 @@ fn dispatch_keymap_action(app: &mut App, key: KeyEvent) -> bool {
         Action::PaneFocusRight => crate::tui::pane::input::move_focus(app, Direction::Right),
         Action::PaneCycleNext => crate::tui::pane::input::cycle_focus(app, true),
         Action::PaneCyclePrev => crate::tui::pane::input::cycle_focus(app, false),
-        Action::NavigationViewArtists => {
-            switch_or_set_focused_pane(app, View::Artists, crate::tui::pane::ModuleId::Artists);
-            true
-        }
-        Action::NavigationViewPlaylists => {
-            switch_or_set_focused_pane(app, View::Playlists, crate::tui::pane::ModuleId::Playlists);
-            true
-        }
-        Action::NavigationViewQueue => {
-            switch_or_set_focused_pane(app, View::Queue, crate::tui::pane::ModuleId::Queue);
-            true
-        }
-        Action::NavigationViewYoutube => {
-            switch_or_set_focused_pane(app, View::Youtube, crate::tui::pane::ModuleId::Youtube);
-            true
-        }
+        Action::NavigationViewArtists => { app.switch_window(0); true }
+        Action::NavigationViewPlaylists => { app.switch_window(1); true }
+        Action::NavigationViewQueue => { app.switch_window(2); true }
+        Action::NavigationViewYoutube => { app.switch_window(3); true }
         Action::NavigationViewCycleNext => {
             cycle_view(app, true);
             true
@@ -685,14 +673,18 @@ fn dispatch_keymap_action(app: &mut App, key: KeyEvent) -> bool {
             app.toggle_artwork();
             true
         }
-        Action::WindowManagerOpen
-        | Action::NavigationWindow5
-        | Action::NavigationWindow6
-        | Action::NavigationWindow7
-        | Action::NavigationWindow8
-        | Action::NavigationWindow9 => {
-            // Wired up in a later task (window manager overlay).
-            false
+        Action::NavigationWindow5 => { switch_window_or_toast(app, 4); true }
+        Action::NavigationWindow6 => { switch_window_or_toast(app, 5); true }
+        Action::NavigationWindow7 => { switch_window_or_toast(app, 6); true }
+        Action::NavigationWindow8 => { switch_window_or_toast(app, 7); true }
+        Action::NavigationWindow9 => { switch_window_or_toast(app, 8); true }
+        Action::WindowManagerOpen => {
+            app.overlay = Some(Overlay::WindowManager {
+                cursor: app.windows.active_slot,
+                editing_label: None,
+                pending_move: None,
+            });
+            true
         }
     }
 }
@@ -2501,28 +2493,32 @@ fn switch_view(app: &mut App, view: View) {
     }
 }
 
-fn switch_or_set_focused_pane(app: &mut App, view: View, module: crate::tui::pane::ModuleId) {
-    if app.pane_workspace.is_active() {
-        app.pane_workspace
-            .set_module(app.pane_workspace.focused_pane, module);
-    } else {
-        switch_view(app, view);
+fn switch_window_or_toast(app: &mut App, slot: usize) {
+    if !app.switch_window(slot) {
+        app.set_status_toast(format!(
+            "no window at slot {} — press W to create",
+            slot + 1
+        ));
     }
 }
 
 /// Cycle the browse view forward (`fwd=true`, Tab) or backward (Shift+Tab).
 fn cycle_view(app: &mut App, fwd: bool) {
-    let next = match (app.view, fwd) {
-        (View::Artists, true) => View::Playlists,
-        (View::Playlists, true) => View::Queue,
-        (View::Queue, true) => View::Youtube,
-        (View::Youtube, true) => View::Artists,
-        (View::Artists, false) => View::Youtube,
-        (View::Youtube, false) => View::Queue,
-        (View::Playlists, false) => View::Artists,
-        (View::Queue, false) => View::Playlists,
+    let occupied: Vec<usize> = app.windows.iter_occupied().map(|(i, _)| i).collect();
+    if occupied.is_empty() {
+        return;
+    }
+    let cur = occupied
+        .iter()
+        .position(|&i| i == app.windows.active_slot)
+        .unwrap_or(0);
+    let n = occupied.len();
+    let next = if fwd {
+        occupied[(cur + 1) % n]
+    } else {
+        occupied[cur.checked_sub(1).unwrap_or(n - 1)]
     };
-    switch_view(app, next);
+    app.switch_window(next);
 }
 
 // ---------------------------------------------------------------------------

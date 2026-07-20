@@ -362,32 +362,10 @@ pub fn handle_pane_edit_key(app: &mut App, key: KeyEvent) -> bool {
         _ => {}
     }
 
-    // 1/2/3/4: change the focused pane's module to the matching view.
-    match key.code {
-        KeyCode::Char('1') if key.modifiers == KeyModifiers::NONE => {
-            return change_focused_module(app, ModuleId::Artists);
-        }
-        KeyCode::Char('2') if key.modifiers == KeyModifiers::NONE => {
-            return change_focused_module(app, ModuleId::Playlists);
-        }
-        KeyCode::Char('3') if key.modifiers == KeyModifiers::NONE => {
-            return change_focused_module(app, ModuleId::Queue);
-        }
-        KeyCode::Char('4') if key.modifiers == KeyModifiers::NONE => {
-            return change_focused_module(app, ModuleId::Youtube);
-        }
-        // `5` changes the focused pane's module to Now Playing (big
-        // player bar). Mirrors 1-4 for Artists/Playlists/Queue/YouTube.
-        KeyCode::Char('5') if key.modifiers == KeyModifiers::NONE => {
-            return change_focused_module(app, ModuleId::NowPlaying);
-        }
-        _ => {}
-    }
-
     // Global keys that keep working in PaneEdit mode:
-    // Playback (Space, >, <, ,, ., +, -), quit (q), view-switch is remapped
-    // above to change the focused pane's module. Mute is on `Ctrl+w, m`
-    // (we don't intercept it here — the prefix handler is pane-mode-aware).
+    // Playback (Space, >, <, ,, ., +, -), quit (q). Mute is on
+    // `Ctrl+w, m` (we don't intercept it here — the prefix handler is
+    // pane-mode-aware).
     match key.code {
         KeyCode::Char(' ') => {
             app.toggle_or_resume();
@@ -439,23 +417,6 @@ pub fn handle_pane_edit_key(app: &mut App, key: KeyEvent) -> bool {
 fn resize_focused(app: &mut App, dir: Direction) -> bool {
     let target = app.pane_workspace.focused_pane;
     let _ = app.pane_workspace.resize(target, dir, RESIZE_STEP);
-    true
-}
-
-/// Change the focused pane's module. Returns true (consumed).
-fn change_focused_module(app: &mut App, module: ModuleId) -> bool {
-    let target = app.pane_workspace.focused_pane;
-    // Warn the user if another pane already shows this module. Two
-    // panes with the same module render identical content (shared
-    // global cursor state) — the user reported this as confusing.
-    if any_other_pane_has_module(&app.pane_workspace, module, target) {
-        app.set_status_toast(format!(
-            "another pane already shows {} — Tab to switch panes",
-            module.label()
-        ));
-    }
-    app.pane_workspace.set_module(target, module);
-    sync_app_view_to_focused_pane(app);
     true
 }
 
@@ -1158,34 +1119,6 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // 1/2/3/4 change module
-    // -----------------------------------------------------------------
-
-    #[test]
-    fn pane_edit_number_keys_change_module() {
-        let mut app = build_app();
-        enter_edit_mode(&mut app);
-        // 1 → Artists (already Artists; still consumed).
-        assert!(handle_pane_edit_key(&mut app, key('1')));
-        // 2 → Playlists.
-        assert!(handle_pane_edit_key(&mut app, key('2')));
-        // 3 → Queue.
-        assert!(handle_pane_edit_key(&mut app, key('3')));
-        // 4 → Youtube.
-        assert!(handle_pane_edit_key(&mut app, key('4')));
-        // Verify the focused pane's module is Youtube.
-        let panes = crate::tui::pane::layout::resolve_rects(
-            &app.pane_workspace.root,
-            Rect::new(0, 0, 100, 30),
-        );
-        let focused = panes
-            .iter()
-            .find(|p| p.pane_id == app.pane_workspace.focused_pane)
-            .unwrap();
-        assert_eq!(focused.module_id, ModuleId::Youtube);
-    }
-
-    // -----------------------------------------------------------------
     // Ctrl+w in PaneEdit mode arms the prefix.
     // -----------------------------------------------------------------
 
@@ -1735,7 +1668,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------
-    // resize_focused / change_focused_module
+    // resize_focused
     // -----------------------------------------------------------------
 
     #[test]
@@ -1747,25 +1680,6 @@ mod tests {
         assert!(resize_focused(&mut app, Direction::Right));
         assert!(resize_focused(&mut app, Direction::Up));
         assert!(resize_focused(&mut app, Direction::Down));
-    }
-
-    #[test]
-    fn change_focused_module_returns_true() {
-        let mut app = build_app();
-        // Change to Queue.
-        assert!(change_focused_module(&mut app, ModuleId::Queue));
-        // Change to Youtube.
-        assert!(change_focused_module(&mut app, ModuleId::Youtube));
-        // Verify.
-        let panes = crate::tui::pane::layout::resolve_rects(
-            &app.pane_workspace.root,
-            Rect::new(0, 0, 100, 30),
-        );
-        let focused = panes
-            .iter()
-            .find(|p| p.pane_id == app.pane_workspace.focused_pane)
-            .unwrap();
-        assert_eq!(focused.module_id, ModuleId::Youtube);
     }
 
     // -----------------------------------------------------------------

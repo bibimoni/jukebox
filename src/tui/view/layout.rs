@@ -790,37 +790,24 @@ fn render_tab_bar(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let theme = Theme::default();
-    // Phase 3 (visual spec H18 / V22 / M38 / M39): tabs use
-    // `Theme::tab(true)` = accent + BOLD + UNDERLINE (not REVERSED) so
-    // they don't collide with row selection (accent + BOLD + REVERSED).
-    // The visual hierarchy becomes: tabs (accent+bold+underline) <
-    // selected row (accent+bold+reverse) < focused pane (accent+thick).
     let dim = theme.status_description();
     let active = theme.tab(true);
     let text = Style::default().fg(theme.text);
 
-    // View-switch tabs — the `N:` prefix matches the actual view-switch keys
-    // (1=Artists, 2=Playlists, 3=Queue, 4=YouTube). The full "YouTube" label is
-    // used so the tab name matches the view name exactly (T3: previously
-    // abbreviated to "YT" which was ambiguous).
-    let tabs: [(&str, View); 4] = [
-        ("1:Artists", View::Artists),
-        ("2:Playlists", View::Playlists),
-        ("3:Queue", View::Queue),
-        ("4:YouTube", View::Youtube),
-    ];
-
     let sep: &'static str = if v_sep() == "|" { " | " } else { " │ " };
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut tabs_w: usize = 0;
-    for (i, (label, view)) in tabs.iter().enumerate() {
-        if i > 0 {
+    let mut first = true;
+    for (slot, w) in app.windows.iter_occupied() {
+        if !first {
             spans.push(Span::styled(sep, dim));
             tabs_w += theme::disp_width(sep);
         }
-        let style = if app.view == *view { active } else { dim };
-        spans.push(Span::styled((*label).to_string(), style));
-        tabs_w += theme::disp_width(label);
+        first = false;
+        let label = format!("{}:{}", slot + 1, w.label);
+        let style = if slot == app.windows.active_slot { active } else { dim };
+        spans.push(Span::styled(label.clone(), style));
+        tabs_w += theme::disp_width(&label);
     }
 
     // Breadcrumb right-aligned: `Artists › 40mP › Cosmic`. Only render when
