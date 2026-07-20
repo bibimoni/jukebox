@@ -276,6 +276,10 @@ pub struct LayoutState {
     /// persisted — the app always starts in Normal mode.
     #[serde(default)]
     pub pane_workspace: Option<crate::tui::pane::persistence::PaneWorkspaceDto>,
+    /// Custom windows: slot array + active slot. Migrated from the old
+    /// `pane_workspace` field on first load. `None` on old state files.
+    #[serde(default)]
+    pub windows: Option<crate::tui::pane::persistence::WindowsDto>,
 }
 
 fn default_sidebar_visible() -> bool {
@@ -354,6 +358,7 @@ impl Default for LayoutState {
             player_bar_hidden: false,
             playlist_col: PlaylistColState::default(),
             pane_workspace: None,
+            windows: None,
         }
     }
 }
@@ -438,6 +443,8 @@ pub struct LayoutSave<'a> {
     /// Pane workspace DTO. `None` if the pane system hasn't been used
     /// (a single Artists root pane is the default).
     pub pane_workspace: Option<&'a crate::tui::pane::persistence::PaneWorkspaceDto>,
+    /// Custom windows DTO. `None` if the windows system hasn't been used.
+    pub windows: Option<&'a crate::tui::pane::persistence::WindowsDto>,
 }
 
 /// Save the layout (focus + widths + volume + shuffle/repeat) to `path`.
@@ -493,6 +500,7 @@ pub fn save_layout_at(path: &Path, input: &LayoutSave) -> Result<()> {
             show_counts: input.playlist_col.show_counts,
         },
         pane_workspace: input.pane_workspace.cloned(),
+        windows: input.windows.cloned(),
     })?;
     conn.execute(
         "INSERT INTO state (key, value) VALUES ('layout', ?1)
@@ -511,10 +519,26 @@ pub fn load_layout_at(path: &Path) -> Result<LayoutState> {
             r.get(0)
         })
         .ok();
-    match v {
-        Some(s) => Ok(serde_json::from_str(&s)?),
-        None => Ok(LayoutState::default()),
+    let mut state = match v {
+        Some(s) => serde_json::from_str::<LayoutState>(&s)?,
+        None => LayoutState::default(),
+    };
+    // Migration: if `windows` is None but `pane_workspace` is Some,
+    // migrate the old single-workspace format to the new windows format.
+    if state.windows.is_none() {
+        let mut windows = crate::tui::pane::persistence::WindowsDto::default();
+        if let Some(old_ws) = state.pane_workspace.take() {
+            // Put the saved pane tree into slot 0 (Artists builtin).
+            windows.slots[0] = Some(crate::tui::pane::persistence::WindowDto {
+                label: "Artists".into(),
+                pane_workspace: old_ws,
+                is_builtin: true,
+                flags: crate::tui::window::WindowFlags::builtin(true),
+            });
+        }
+        state.windows = Some(windows);
     }
+    Ok(state)
 }
 
 // --- Playlists ---

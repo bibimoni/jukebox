@@ -433,6 +433,7 @@ fn main() -> anyhow::Result<()> {
                 pane_workspace: Some(&crate::tui::pane::persistence::PaneWorkspaceDto::from(
                     &app.pane_workspace,
                 )),
+                windows: None,
             });
             let _ = state::save_playlists(&app.playlists);
             let _ = state::save_command_history(&app.command_history);

@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::tui::pane::model::{PaneId, PaneNode, PaneWorkspace, UiMode};
+use crate::tui::window::{Window, WindowFlags, Windows, FIRST_CUSTOM_SLOT, MAX_WINDOWS};
 
 /// Serializable snapshot of a `PaneWorkspace`. Persisted as a field of
 /// `state::LayoutState` (alongside the other UI prefs). Loaded on
@@ -86,6 +87,97 @@ fn max_leaf_id(node: &PaneNode) -> PaneId {
         PaneNode::Split { first, second, .. } => {
             std::cmp::max(max_leaf_id(first), max_leaf_id(second))
         }
+    }
+}
+
+/// Serializable form of a single `Window`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowDto {
+    pub label: String,
+    pub pane_workspace: PaneWorkspaceDto,
+    pub is_builtin: bool,
+    pub flags: WindowFlags,
+}
+
+impl From<&Window> for WindowDto {
+    fn from(w: &Window) -> Self {
+        Self {
+            label: w.label.clone(),
+            pane_workspace: PaneWorkspaceDto::from(&w.pane_workspace),
+            is_builtin: w.is_builtin,
+            flags: w.flags.clone(),
+        }
+    }
+}
+
+impl From<WindowDto> for Window {
+    fn from(dto: WindowDto) -> Self {
+        Self {
+            label: dto.label,
+            pane_workspace: dto.pane_workspace.into(),
+            is_builtin: dto.is_builtin,
+            flags: dto.flags,
+        }
+    }
+}
+
+/// Serializable form of the `Windows` slot array. Uses `Vec<Option<WindowDto>>`
+/// of length `MAX_WINDOWS` so serde can round-trip the array.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowsDto {
+    pub slots: Vec<Option<WindowDto>>,
+    pub active_slot: usize,
+}
+
+impl Default for WindowsDto {
+    fn default() -> Self {
+        Self::from(&Windows::default())
+    }
+}
+
+impl From<&Windows> for WindowsDto {
+    fn from(w: &Windows) -> Self {
+        let slots: Vec<Option<WindowDto>> = w
+            .slots
+            .iter()
+            .map(|opt| opt.as_ref().map(WindowDto::from))
+            .collect();
+        Self {
+            slots,
+            active_slot: w.active_slot,
+        }
+    }
+}
+
+impl From<WindowsDto> for Windows {
+    fn from(dto: WindowsDto) -> Self {
+        // Validate: slots.len() must be MAX_WINDOWS, slots[0..4] must be Some
+        // and is_builtin, active_slot must be valid and occupied.
+        // On any violation, fall back to Windows::default() (safe — state
+        // is ephemeral UI prefs).
+        if dto.slots.len() != MAX_WINDOWS {
+            return Windows::default();
+        }
+        let mut slots: [Option<Window>; MAX_WINDOWS] = Default::default();
+        let mut active_slot = dto.active_slot;
+        for (i, opt) in dto.slots.into_iter().enumerate() {
+            if i >= MAX_WINDOWS {
+                break;
+            }
+            slots[i] = opt.map(Window::from);
+        }
+        // Validate builtins: slots 0-3 must be Some with is_builtin == true.
+        for i in 0..FIRST_CUSTOM_SLOT {
+            match &slots[i] {
+                Some(w) if w.is_builtin => {}
+                _ => return Windows::default(),
+            }
+        }
+        // Validate active_slot.
+        if active_slot >= MAX_WINDOWS || slots[active_slot].is_none() {
+            active_slot = 0;
+        }
+        Windows { slots, active_slot }
     }
 }
 
@@ -257,5 +349,88 @@ mod tests {
         };
         // max leaf id is 7 (in the nested right split).
         assert_eq!(max_leaf_id(&root), PaneId(7));
+    }
+
+    /// Round-trip a single custom `Window` through `WindowDto` and JSON.
+    #[test]
+    fn window_dto_round_trip() {
+        let w = Window::new_custom("test".into());
+        let dto = WindowDto::from(&w);
+        let json = serde_json::to_string(&dto).unwrap();
+        let restored: WindowDto = serde_json::from_str(&json).unwrap();
+        let w2: Window = restored.into();
+        assert_eq!(w2.label, "test");
+        assert!(!w2.is_builtin);
+        assert!(w2.flags.can_rename);
+        assert!(w2.flags.can_delete);
+        assert!(w2.flags.can_move);
+        assert!(w2.flags.can_split);
+    }
+
+    /// Round-trip a `Windows` slot array (4 builtins + 1 custom) through
+    /// `WindowsDto` and JSON.
+    #[test]
+    fn windows_dto_round_trip() {
+        let mut wins = Windows::default();
+        wins.slots[4] = Some(Window::new_custom("Custom".into()));
+        let dto = WindowsDto::from(&wins);
+        let json = serde_json::to_string(&dto).unwrap();
+        let restored: Windows = serde_json::from_str::<WindowsDto>(&json).unwrap().into();
+        let occupied = restored.slots.iter().filter(|s| s.is_some()).count();
+        assert_eq!(occupied, 5);
+        assert_eq!(restored.active_slot, 0);
+    }
+
+    /// Empty slots vec falls back to `Windows::default()` (4 builtins,
+    /// active_slot 0).
+    #[test]
+    fn windows_dto_empty_slots_falls_back() {
+        let dto = WindowsDto {
+            slots: vec![],
+            active_slot: 0,
+        };
+        let wins: Windows = dto.into();
+        let occupied = wins.slots.iter().filter(|s| s.is_some()).count();
+        assert_eq!(occupied, 4);
+        assert_eq!(wins.active_slot, 0);
+    }
+
+    /// Wrong-length slots vec (len != MAX_WINDOWS) falls back to
+    /// `Windows::default()`.
+    #[test]
+    fn windows_dto_wrong_length_falls_back() {
+        let dto = WindowsDto {
+            slots: vec![None; 5],
+            active_slot: 0,
+        };
+        let wins: Windows = dto.into();
+        let occupied = wins.slots.iter().filter(|s| s.is_some()).count();
+        assert_eq!(occupied, 4);
+        assert_eq!(wins.active_slot, 0);
+    }
+
+    /// Missing builtin (slots[0] = None) falls back to `Windows::default()`.
+    #[test]
+    fn windows_dto_missing_builtin_falls_back() {
+        let mut wins = Windows::default();
+        wins.slots[0] = None;
+        let dto = WindowsDto::from(&wins);
+        let restored: Windows = dto.into();
+        // The fallback should have all 4 builtins back.
+        let occupied = restored.slots.iter().filter(|s| s.is_some()).count();
+        assert_eq!(occupied, 4);
+        assert_eq!(restored.active_slot, 0);
+        assert!(restored.slots[0].is_some());
+    }
+
+    /// Valid 4-builtin slots but `active_slot` points at an empty slot
+    /// (4) should clamp `active_slot` to 0.
+    #[test]
+    fn windows_dto_active_slot_empty_clamps_to_zero() {
+        let wins = Windows::default();
+        let mut dto = WindowsDto::from(&wins);
+        dto.active_slot = 4; // empty slot
+        let restored: Windows = dto.into();
+        assert_eq!(restored.active_slot, 0);
     }
 }
