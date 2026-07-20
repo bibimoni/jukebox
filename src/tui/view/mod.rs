@@ -14,4 +14,5 @@ pub mod publication;
 pub mod radio;
 pub mod sidebar;
 pub mod theme;
+pub mod window_manager;
 pub mod yt_view;

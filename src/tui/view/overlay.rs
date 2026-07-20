@@ -115,7 +115,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
             render_keybindings_overlay(f, area, app, cursor, capturing)
         }
         Overlay::WindowManager { .. } => {
-            // Wired up in a later task — render nothing for now.
+            crate::tui::view::window_manager::render(f, area, app);
         }
     }
 }

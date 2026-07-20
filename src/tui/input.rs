@@ -1989,9 +1989,176 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent) {
             }
             app.overlay = Some(Overlay::Keybindings { cursor, capturing });
         }
-        Some(overlay @ Overlay::WindowManager { .. }) => {
-            // Wired up in a later task — put the overlay back unmodified.
-            app.overlay = Some(overlay);
+        Some(Overlay::WindowManager {
+            cursor,
+            editing_label,
+            pending_move,
+        }) => {
+            use crate::tui::window::{FIRST_CUSTOM_SLOT, MAX_WINDOWS};
+            let mut cursor = cursor;
+            let mut editing_label = editing_label;
+            let mut pending_move = pending_move;
+
+            // Mode 1: Renaming.
+            if let Some(buf) = editing_label.as_mut() {
+                match key.code {
+                    KeyCode::Esc => {
+                        app.overlay = None;
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(w) = app.windows.slots[cursor].as_mut() {
+                            if w.flags.can_rename {
+                                w.label = buf.clone();
+                            } else {
+                                app.set_status_toast("rename disabled for this window".into());
+                            }
+                        }
+                        app.overlay = None;
+                        return;
+                    }
+                    KeyCode::Backspace => {
+                        buf.pop();
+                    }
+                    KeyCode::Char(c) if !c.is_control() => {
+                        buf.push(c);
+                    }
+                    _ => {}
+                }
+                app.overlay = Some(Overlay::WindowManager {
+                    cursor,
+                    editing_label,
+                    pending_move: None,
+                });
+                return;
+            }
+
+            // Mode 2: Move target selection.
+            if pending_move.is_some() {
+                match key.code {
+                    KeyCode::Esc => {
+                        app.overlay = None;
+                        return;
+                    }
+                    KeyCode::Char(c) if ('1'..='9').contains(&c) => {
+                        let target = (c as u8 - b'1') as usize;
+                        let source = cursor;
+                        // Only customs can move (check flags).
+                        if let Some(sw) = app.windows.slots[source].as_ref() {
+                            if !sw.flags.can_move {
+                                app.set_status_toast("move disabled for this window".into());
+                                app.overlay = None;
+                                return;
+                            }
+                        }
+                        // Target must be a custom slot (4-8).
+                        if target < FIRST_CUSTOM_SLOT {
+                            app.set_status_toast("can't move to a builtin slot".into());
+                            app.overlay = None;
+                            return;
+                        }
+                        // Swap or move.
+                        let source_window = app.windows.slots[source].take();
+                        let target_window = app.windows.slots[target].take();
+                        app.windows.slots[target] = source_window;
+                        app.windows.slots[source] = target_window;
+                        // If the active window moved, update active_slot.
+                        if app.windows.active_slot == source {
+                            app.windows.active_slot = target;
+                        } else if app.windows.active_slot == target
+                            && app.windows.slots[source].is_some()
+                        {
+                            app.windows.active_slot = source;
+                        }
+                        app.set_status_toast("window moved".into());
+                        app.overlay = None;
+                        return;
+                    }
+                    _ => {}
+                }
+                app.overlay = Some(Overlay::WindowManager {
+                    cursor,
+                    editing_label: None,
+                    pending_move,
+                });
+                return;
+            }
+
+            // Mode 3: Normal.
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = None;
+                    return;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    cursor = (cursor + 1) % MAX_WINDOWS;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    cursor = cursor.checked_sub(1).unwrap_or(MAX_WINDOWS - 1);
+                }
+                KeyCode::Char('c') => {
+                    if app.windows.customs_full() {
+                        app.set_status_toast("max 9 windows — delete one first".into());
+                    } else if let Some(slot) = app.windows.next_empty_custom_slot() {
+                        app.windows.slots[slot] =
+                            Some(crate::tui::window::Window::new_custom("New Window".into()));
+                        cursor = slot;
+                        app.set_status_toast(format!("created window at slot {}", slot + 1));
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let Some(w) = app.windows.slots[cursor].as_ref() {
+                        if w.flags.can_rename {
+                            editing_label = Some(w.label.clone());
+                        } else {
+                            app.set_status_toast("rename disabled for this window".into());
+                        }
+                    }
+                }
+                KeyCode::Char('d') => {
+                    if let Some(w) = app.windows.slots[cursor].as_ref() {
+                        if w.flags.can_delete {
+                            app.windows.slots[cursor] = None;
+                            if app.windows.active_slot == cursor {
+                                app.windows.active_slot = 0;
+                            }
+                            app.switch_window(app.windows.active_slot);
+                            app.set_status_toast("window deleted".into());
+                        } else {
+                            app.set_status_toast("delete disabled for this window".into());
+                        }
+                    }
+                    // If cursor now points at empty slot, move to nearest occupied.
+                    if app.windows.slots[cursor].is_none() && cursor >= FIRST_CUSTOM_SLOT {
+                        cursor = app
+                            .windows
+                            .iter_occupied()
+                            .map(|(i, _)| i)
+                            .next()
+                            .unwrap_or(0);
+                    }
+                }
+                KeyCode::Char('m') => {
+                    if let Some(w) = app.windows.slots[cursor].as_ref() {
+                        if w.flags.can_move {
+                            pending_move = Some(cursor);
+                        } else {
+                            app.set_status_toast("move disabled for this window".into());
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    app.switch_window(cursor);
+                    app.overlay = None;
+                    return;
+                }
+                _ => {}
+            }
+            app.overlay = Some(Overlay::WindowManager {
+                cursor,
+                editing_label,
+                pending_move,
+            });
         }
         None => {}
     }
