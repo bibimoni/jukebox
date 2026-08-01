@@ -471,10 +471,7 @@ fn duplicate_module_warning_on_split() {
     );
     // The module picker overlay should be open. Press Enter to confirm
     // the default cursor (Artists at index 0).
-    handle_key(
-        &mut app,
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-    );
+    handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
     assert!(
         app.status_toast.is_some(),
         "confirming Artists in the module picker when another pane already shows it should emit a warning toast"

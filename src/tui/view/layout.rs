@@ -804,8 +804,16 @@ fn render_tab_bar(f: &mut Frame, area: Rect, app: &App) {
             tabs_w += theme::disp_width(sep);
         }
         first = false;
-        let label = format!("{}:{}", slot + 1, w.label);
-        let style = if slot == app.windows.active_slot { active } else { dim };
+        let label = format!(
+            "{}:{}",
+            slot + 1,
+            crate::tui::window::window_display_label(w)
+        );
+        let style = if slot == app.windows.active_slot {
+            active
+        } else {
+            dim
+        };
         spans.push(Span::styled(label.clone(), style));
         tabs_w += theme::disp_width(&label);
     }

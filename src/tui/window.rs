@@ -6,6 +6,21 @@
 use crate::tui::pane::{ModuleId, PaneWorkspace};
 use serde::{Deserialize, Serialize};
 
+/// The label shown in the tab bar for a window. For custom windows this is
+/// the user-chosen name. For builtins it's the focused pane's module label,
+/// so a builtin whose workspace was changed (split or different module)
+/// shows what's actually rendered, not the fixed builtin name. An unmodified
+/// builtin (single pane matching its label) produces the same label as
+/// before, so existing tests and muscle memory (`1:Artists`) are preserved.
+pub fn window_display_label(w: &Window) -> String {
+    if w.is_builtin {
+        let module = crate::tui::pane::input::focused_module(&w.pane_workspace);
+        module.label().to_string()
+    } else {
+        w.label.clone()
+    }
+}
+
 /// Maximum total windows (4 builtins + 5 custom = 9). Slots are 0-indexed
 /// internally (0-8); the user sees 1-9.
 pub const MAX_WINDOWS: usize = 9;

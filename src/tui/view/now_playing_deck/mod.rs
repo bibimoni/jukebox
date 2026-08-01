@@ -48,7 +48,7 @@ use crate::tui::app::App;
 
 /// Rows reserved by the application layout for each deck class. These
 /// include the outer border for bordered layouts.
-pub const WIDE_HEIGHT: u16 = 11;
+pub const WIDE_HEIGHT: u16 = 12;
 pub const MEDIUM_HEIGHT: u16 = 12;
 pub const COMPACT_HEIGHT: u16 = 7;
 pub const MINIMAL_HEIGHT: u16 = 3;
@@ -177,7 +177,18 @@ pub fn geometry(area: Rect, app: &App) -> DeckGeometry {
     if area.width == 0 || area.height == 0 {
         return DeckGeometry::default();
     }
-    let breakpoint = if area.width >= Breakpoint::Wide.min_width() && area.height == WIDE_HEIGHT {
+    // Determine the breakpoint the SAME way the layout does: the layout
+    // sets `player_bar_state.mode = Big` when `pick_breakpoint` returns
+    // Wide. Using width+height alone is unreliable when WIDE_HEIGHT ==
+    // MEDIUM_HEIGHT (both 12): a 120-wide bar at height 12 could be
+    // either Wide (from a 120x30 terminal) or Medium (from a 120x25
+    // terminal). The mode field disambiguates because it's set from
+    // `pick_breakpoint(full_terminal_area)`.
+    use crate::tui::view::player_bar_big::PlayerBarMode;
+    let breakpoint = if app.player_bar_state.mode == PlayerBarMode::Big
+        && area.width >= Breakpoint::Wide.min_width()
+        && area.height >= WIDE_HEIGHT
+    {
         Breakpoint::Wide
     } else if area.width >= Breakpoint::Medium.min_width() && area.height >= MEDIUM_HEIGHT {
         Breakpoint::Medium
@@ -201,9 +212,14 @@ pub fn geometry(area: Rect, app: &App) -> DeckGeometry {
             } else {
                 inner.width
             };
-            let progress_area = Rect::new(inner.x, inner.y + 5, content_width, 1);
+            // Metadata is 5 rows in Wide (title/artist/album/quality + spare)
+            // and 4 rows in Medium. Progress follows immediately after the
+            // state row (metadata + 1), so the y offset differs by 1.
+            let meta_h = if breakpoint == Breakpoint::Wide { 5 } else { 4 };
+            let progress_y = inner.y + meta_h + 1; // +1 for the state row
+            let progress_area = Rect::new(inner.x, progress_y, content_width, 1);
             geometry.progress = progress::progress_bar_rect(progress_area, app);
-            let y = inner.y + 6;
+            let y = progress_y + 1;
             let previous = if crate::tui::view::theme::is_ascii() {
                 "[<] Previous"
             } else {

@@ -1057,3 +1057,139 @@ fn render_yt_explore_shows_loading_state_with_session() {
 
     let _ = std::fs::remove_file(&script);
 }
+
+/// Reproduce the "picked track X but track Y played" bug.
+///
+/// ytmusicapi's `get_home()` returns items with BOTH `video_id` AND
+/// `playlist_id` for tracks — the `playlist_id` is `RDAMVM<video_id>` (the
+/// radio auto-mix, NOT a standalone playlist). The Home consumer must check
+/// `video_id` FIRST so the item is treated as a track, not a playlist.
+///
+/// This test sets up Home sections with the exact shape ytmusicapi returns
+/// (tracks with both fields), picks a track via `play_home_selection_from`,
+/// and prints what actually plays. If the bug is present, the track is
+/// treated as a playlist → `send_get_playlist("RDAMVM<vid>")` fires → the
+/// RDAMVM guard rejects it → nothing plays (or a stale pending_discover_play
+/// from a prior pick fires → wrong track plays).
+#[test]
+fn home_track_with_both_video_id_and_playlist_id_plays_as_track() {
+    // Home sections matching ytmusicapi's get_home() output: each track has
+    // BOTH video_id and playlist_id=RDAMVM<video_id>.
+    let map = one_cmd_map(
+        "home",
+        serde_json::json!({
+            "ok": true,
+            "data": {
+                "home_sections": [
+                    {
+                        "title": "Listen again",
+                        "items": [
+                            {
+                                "title": "moment",
+                                "video_id": "vid_moment",
+                                "playlist_id": "RDAMVMvid_moment",
+                                "artist": "Artist A"
+                            },
+                            {
+                                "title": "spring",
+                                "video_id": "vid_spring",
+                                "playlist_id": "RDAMVMvid_spring",
+                                "artist": "Artist B"
+                            }
+                        ]
+                    }
+                ]
+            }
+        }),
+    );
+    let (script, map_file) = fake_sidecar(&map);
+    let (_xdg, mut app) = yt_app_on_tab(&script, YtTab::Home);
+
+    // Populate local sections first (populate_home_state), then let on_tick
+    // fold in the YouTube shelves (prepend).
+    let local_state = app.populate_home_state();
+    app.yt_view.home = local_state;
+    let landed = tick_until(&mut app, 250, |a| a.yt_view.home_sections_cached.is_some());
+    assert!(landed, "home_sections_cached should land");
+
+    // Print all sections + items so we can see what the Home tab shows.
+    eprintln!("=== home.sections after YouTube shelves landed ===");
+    for (i, (sec, items)) in app.yt_view.home.sections.iter().enumerate() {
+        eprintln!("  [{i}] section={:?} ({} items)", sec, items.len());
+        for (j, item) in items.iter().enumerate() {
+            eprintln!("      [{j}] title={:?} kind={:?}", item.title, item.kind);
+        }
+    }
+
+    // Find the "moment" track item. It should be a Track, NOT a Playlist.
+    let moment_item = app
+        .yt_view
+        .home
+        .sections
+        .iter()
+        .flat_map(|(_, items)| items)
+        .find(|it| it.title == "moment")
+        .expect("'moment' item should exist in home.sections");
+
+    eprintln!("=== moment item kind: {:?}", moment_item.kind);
+
+    // The bug: if playlist_id is checked first, this is a Playlist with
+    // id="RDAMVMvid_moment" (not a Track with id="vid_moment").
+    use jukebox::tui::view::home::HomeItemKind;
+    match &moment_item.kind {
+        HomeItemKind::Track { id, .. } => {
+            eprintln!("  OK: Track with id={id:?}");
+            assert_eq!(id, "vid_moment", "track id should be the video_id");
+        }
+        HomeItemKind::Playlist { id, .. } => {
+            eprintln!("  BUG: Playlist with id={id:?} (should be Track)");
+            panic!("moment was treated as a Playlist, not a Track — the video_id/playlist_id check order is wrong");
+        }
+        other => {
+            eprintln!("  unexpected kind: {other:?}");
+            panic!("unexpected kind for moment item: {other:?}");
+        }
+    }
+
+    // Now simulate pressing Enter on "moment": set cursor to the moment item
+    // and call play_home_selection_from. Print what plays.
+    let moment_section_idx = app
+        .yt_view
+        .home
+        .sections
+        .iter()
+        .position(|(_, items)| items.iter().any(|it| it.title == "moment"))
+        .expect("section containing 'moment' should exist");
+    let moment_cursor = app.yt_view.home.sections[moment_section_idx]
+        .1
+        .iter()
+        .position(|it| it.title == "moment")
+        .expect("'moment' should be in its section");
+    app.yt_view.home.focused_section = moment_section_idx;
+    app.yt_view.home.cursor = moment_cursor;
+
+    eprintln!(
+        "=== picking moment (section={}, cursor={}) ===",
+        moment_section_idx, moment_cursor
+    );
+    let home = app.yt_view.home.clone();
+    app.play_home_selection_from(&home);
+
+    eprintln!("=== after play_home_selection_from ===");
+    eprintln!("  pending_discover_play={:?}", app.pending_discover_play);
+    eprintln!("  pending_play={:?}", app.pending_play);
+    eprintln!("  now_playing={:?}", app.now_playing);
+
+    // If the bug is present: pending_discover_play=Some("RDAMVMvid_moment")
+    // (treated as playlist) and the RDAMVM guard rejects it → nothing plays.
+    // If fixed: pending_play=Some("vid_moment") (treated as track) and the
+    // URL resolve fires → the track plays.
+    assert!(
+        app.pending_discover_play.is_none(),
+        "moment should NOT be treated as a playlist (pending_discover_play should be None), got {:?}",
+        app.pending_discover_play
+    );
+
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&map_file);
+}

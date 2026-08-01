@@ -40,9 +40,18 @@ pub fn spinner_glyph(app: &App) -> &'static str {
 /// mixed-mode queue). Only `pending_play` (a pending remote cold-miss swap)
 /// or a Remote `now_playing` that isn't playing yet while the session
 /// resolves counts as buffering.
+///
+/// Paused vs buffering: a Remote track that isn't playing because the user
+/// pressed Space (paused) must NOT show as buffering — even if a background
+/// premium preload is in flight. `pause_started_at` distinguishes the two
+/// states: when set, the player was explicitly paused by the user.
 pub fn is_buffering(app: &App) -> bool {
     if app.pending_play.is_some() {
         return true;
+    }
+    // A paused track is not buffering, even if a background resolve is running.
+    if app.pause_started_at.is_some() {
+        return false;
     }
     // A local track is never buffering, regardless of session state.
     matches!(

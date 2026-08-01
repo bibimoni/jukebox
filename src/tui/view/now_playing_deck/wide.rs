@@ -80,7 +80,10 @@ pub fn render_wide(f: &mut Frame, area: Rect, app: &App, focused: bool) {
     let art_rows = crate::tui::view::now_playing_deck::art::art_panel_rows(app);
     // The metadata component needs 4 rows (title/artist/album/quality). The
     // top band is the taller of the art and metadata so neither is clipped.
-    let top_band_h = if show_art { art_rows.max(4) } else { 4 };
+    // The metadata component needs 5 rows (title/artist/album/quality +
+    // one spare for a 2-line title or secondary title). The top band is
+    // the taller of the art and metadata so neither is clipped.
+    let top_band_h = if show_art { art_rows.max(5) } else { 5 };
     // Store the art panel Rect on App so the event loop can place the Kitty
     // graphics escape sequence after the frame is drawn. Cell gives interior
     // mutability (the render path takes &App, not &mut App).
@@ -150,7 +153,7 @@ pub fn render_wide(f: &mut Frame, area: Rect, app: &App, focused: bool) {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(4), // metadata (artist/title/album/quality)
+                Constraint::Length(5), // metadata (title/artist/album/quality + spare)
                 Constraint::Length(1), // playback state
                 Constraint::Length(1), // progress
                 Constraint::Length(1), // controls + volume

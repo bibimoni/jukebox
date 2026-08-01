@@ -167,8 +167,8 @@ impl From<WindowsDto> for Windows {
             slots[i] = opt.map(Window::from);
         }
         // Validate builtins: slots 0-3 must be Some with is_builtin == true.
-        for i in 0..FIRST_CUSTOM_SLOT {
-            match &slots[i] {
+        for slot in slots.iter().take(FIRST_CUSTOM_SLOT) {
+            match slot {
                 Some(w) if w.is_builtin => {}
                 _ => return Windows::default(),
             }

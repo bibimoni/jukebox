@@ -38,6 +38,17 @@ pub enum ErrorScope {
     /// `on_tick` provider-state degradation so one DRM video doesn't mark
     /// the whole YouTube tab "offline — showing cached".
     Resolve,
+    /// A per-track watch_playlist failure (video unavailable, private,
+    /// region-blocked). Like Resolve, this is a SINGLE-TRACK failure —
+    /// the provider is healthy and other tracks still play. The most
+    /// common trigger is the startup metadata fetch: `pending_metadata_fetch`
+    /// fires `get_watch_playlist(last_played_track_id)`, and if that video
+    /// is no longer available, ytmusicapi raises "No content returned by
+    /// the server. Ensure you have access to RDAMVM<video_id>...". Without
+    /// this scope, that error would degrade the provider to [Y err] on
+    /// every launch — even though the user can still browse/play everything
+    /// else.
+    Watch,
     Other,
 }
 
@@ -1122,10 +1133,15 @@ impl Session {
             }
             (Response::Error(e), Pending::Watch) => {
                 // Free the watch inflight guard so a later auto-advance can
-                // fire a fresh radio refill. Surface the error so `App::on_tick`
-                // can stop cleanly instead of hanging on a wedged inflight.
+                // fire a fresh radio refill. Surface the error as a Watch-
+                // scoped (per-track) error, NOT a provider-wide error —
+                // the most common trigger is the startup metadata fetch
+                // (get_watch_playlist on the last-played track), and if
+                // that video is unavailable, the error must NOT degrade the
+                // whole YouTube tab to [Y err]. The provider is still
+                // healthy; only this one video is dead.
                 self.watch_inflight = false;
-                self.set_error(ErrorScope::Other, e.clone());
+                self.set_error(ErrorScope::Watch, e.clone());
             }
             (Response::Error(e), _) => {
                 self.set_error(ErrorScope::Other, e.clone());
@@ -1144,6 +1160,20 @@ impl Session {
         // seen again via a later search/get_playlist) overwrites in place and
         // must NOT get a second deque entry, or the deque/map would desync.
         let is_new = !self.track_cache.contains_key(&t.video_id);
+        // Preserve the fmt from a prior resolve when re-caching. A track
+        // can be cached by search/get_playlist (fmt=None) and then have its
+        // premium URL resolved by `preload_next_url` (fmt=256k). If the
+        // user then selects it from Home, `cache_track_pub` fires and
+        // would RESET fmt to None — discarding the premium tier info so
+        // the statusline / Now Playing deck would show 129k forever (the
+        // premium resolve is already cached in url_cache, so
+        // send_resolve_premium becomes a no-op and track_cache.fmt is
+        // never re-filled). Preserving fmt keeps the UI in sync with the
+        // url_cache's tier source of truth.
+        let preserved_fmt = self
+            .track_cache
+            .get(&t.video_id)
+            .and_then(|existing| existing.fmt.clone());
         self.track_cache.insert(
             t.video_id.clone(),
             RemoteTrack {
@@ -1152,7 +1182,7 @@ impl Session {
                 artist: t.artist.clone(),
                 album: t.album.clone(),
                 dur: t.dur,
-                fmt: None,
+                fmt: preserved_fmt,
                 isrc: t.isrc.clone(),
             },
         );
@@ -1441,6 +1471,17 @@ impl Session {
     /// eventually loads ALL playlists. When the current fetch completes,
     /// `drain_playlist_queue()` fires the next one.
     pub fn send_get_playlist(&mut self, id: String) -> Result<()> {
+        // Defense-in-depth: reject RDAMVM-prefixed IDs (YouTube auto-radio).
+        // ytmusicapi's get_playlist can't fetch them (returns "No content
+        // returned by the server"), so sending the request would surface a
+        // provider error on every focus. The Home/Explore/Charts play paths
+        // already extract the video_id and use send_watch_playlist instead;
+        // this guard catches the lazy-load path (on_tick) and the `s` reload
+        // if a RDAMVM ID slips through yt_lists (e.g. an older cached state
+        // or a ytmusicapi version that includes auto-mixes in the library).
+        if id.starts_with("RDAMVM") {
+            return Ok(());
+        }
         // Don't re-fetch if already loaded, in flight, or previously failed
         // (a failed id would flood the sidecar every tick otherwise).
         if self.playlist_inflight.contains(&id) || self.failed_playlists.contains(&id) {
@@ -1465,7 +1506,13 @@ impl Session {
     /// set. Returns the id that was fired, if any.
     pub fn drain_playlist_queue(&mut self) -> Option<String> {
         if self.playlist_inflight.is_empty() {
-            if let Some(id) = self.pending_playlist_queue.pop_front() {
+            // Skip RDAMVM IDs queued before the send_get_playlist guard
+            // was added (defense-in-depth — a queued RDAMVM would still
+            // fire here without this check).
+            while let Some(id) = self.pending_playlist_queue.pop_front() {
+                if id.starts_with("RDAMVM") {
+                    continue;
+                }
                 // Skip if already loaded while waiting in the queue.
                 if !self.playlist_inflight.contains(&id) {
                     self.playlist_inflight.insert(id.clone());

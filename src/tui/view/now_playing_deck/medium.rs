@@ -101,7 +101,7 @@ pub fn render_medium(f: &mut Frame, area: Rect, app: &App, focused: bool) {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(4), // metadata
+                Constraint::Length(4), // metadata (title/artist/album/quality)
                 Constraint::Length(1), // state
                 Constraint::Length(1), // progress
                 Constraint::Length(1), // controls + volume

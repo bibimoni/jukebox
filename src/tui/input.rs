@@ -89,6 +89,37 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
+    // YT content tabs (Home/Explore/Charts) handle Enter themselves: Enter
+    // plays the focused item from the tab's cursor, NOT the browse view's
+    // track column. The global keymap's `PlaybackPlaySelected` (bound to Enter)
+    // calls `play_selected()` which uses the browse view's cursor — wrong
+    // context for these tabs. Route Enter here BEFORE `dispatch_keymap_action`
+    // so the tab-specific handler fires instead.
+    if app.view == View::Youtube
+        && app.overlay.is_none()
+        && matches!(key.code, KeyCode::Enter)
+        && matches!(
+            app.yt_view.tab,
+            YtTab::Home | YtTab::Explore | YtTab::Charts
+        )
+    {
+        // Home tab: play the focused Home item.
+        if app.yt_view.tab == YtTab::Home && !app.yt_view.home.sections.is_empty() {
+            let home = app.yt_view.home.clone();
+            app.play_home_selection_from(&home);
+            return;
+        }
+        // Explore/Charts: play the focused playlist/track.
+        if app.yt_view.tab == YtTab::Explore {
+            app.play_explore_selection();
+            return;
+        }
+        if app.yt_view.tab == YtTab::Charts {
+            app.play_charts_selection();
+            return;
+        }
+    }
+
     if dispatch_keymap_action(app, key) {
         return;
     }
@@ -565,16 +596,23 @@ fn dispatch_keymap_action(app: &mut App, key: KeyEvent) -> bool {
         Action::PaneFocusRight => crate::tui::pane::input::move_focus(app, Direction::Right),
         Action::PaneCycleNext => crate::tui::pane::input::cycle_focus(app, true),
         Action::PaneCyclePrev => crate::tui::pane::input::cycle_focus(app, false),
-        Action::NavigationViewArtists => { app.switch_window(0); true }
-        Action::NavigationViewPlaylists => { app.switch_window(1); true }
-        Action::NavigationViewQueue => { app.switch_window(2); true }
+        Action::NavigationViewArtists => {
+            app.switch_window(0);
+            true
+        }
+        Action::NavigationViewPlaylists => {
+            app.switch_window(1);
+            true
+        }
+        Action::NavigationViewQueue => {
+            app.switch_window(2);
+            true
+        }
         Action::NavigationViewYoutube => {
             let was_yt = app.view == View::Youtube;
             app.switch_window(3);
             if !was_yt {
-                app.set_status_toast(
-                    "YT: 1-4 view · Tab cycle · [ ] tabs · Esc exit".into(),
-                );
+                app.set_status_toast("YT: 1-4 view · Tab cycle · [ ] tabs · Esc exit".into());
             }
             true
         }
@@ -682,11 +720,26 @@ fn dispatch_keymap_action(app: &mut App, key: KeyEvent) -> bool {
             app.toggle_artwork();
             true
         }
-        Action::NavigationWindow5 => { switch_window_or_toast(app, 4); true }
-        Action::NavigationWindow6 => { switch_window_or_toast(app, 5); true }
-        Action::NavigationWindow7 => { switch_window_or_toast(app, 6); true }
-        Action::NavigationWindow8 => { switch_window_or_toast(app, 7); true }
-        Action::NavigationWindow9 => { switch_window_or_toast(app, 8); true }
+        Action::NavigationWindow5 => {
+            switch_window_or_toast(app, 4);
+            true
+        }
+        Action::NavigationWindow6 => {
+            switch_window_or_toast(app, 5);
+            true
+        }
+        Action::NavigationWindow7 => {
+            switch_window_or_toast(app, 6);
+            true
+        }
+        Action::NavigationWindow8 => {
+            switch_window_or_toast(app, 7);
+            true
+        }
+        Action::NavigationWindow9 => {
+            switch_window_or_toast(app, 8);
+            true
+        }
         Action::WindowManagerOpen => {
             app.overlay = Some(Overlay::WindowManager {
                 cursor: app.windows.active_slot,

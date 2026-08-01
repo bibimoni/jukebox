@@ -310,7 +310,7 @@ impl Default for ArtworkConfig {
 impl Default for TuiPreferences {
     fn default() -> Self {
         Self {
-            sidebar_visible: true,
+            sidebar_visible: false,
             player_bar_hidden: false,
             pane_status_line_visible: true,
         }

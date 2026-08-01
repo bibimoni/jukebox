@@ -314,7 +314,14 @@ def _yt():
             os.unlink(tf.name)
         except OSError:
             pass
+        sys.stderr.write(
+            f"[sidecar] _yt auth=authed mode={_browser_name() or 'pasted'} "
+            f"cookies_in_header={len(headers.get('Cookie', '').split(';'))}\n"
+        )
+        sys.stderr.flush()
         return ytm
+    sys.stderr.write("[sidecar] _yt auth=GUEST (no usable cookies)\n")
+    sys.stderr.flush()
     return ytmusicapi.YTMusic()  # guest
 
 
@@ -405,6 +412,23 @@ def handle(cmd, arg, ytm):
         return {"playlists": [
             {"id": p.get("playlistId", ""), "name": p.get("title", ""), "count": p.get("playlistCount", 0)}
             for p in ps
+            # Filter None entries: ytmusicapi intermittently returns None
+            # in the list (rare singleColumnBrowseResultsRenderer layout
+            # quirk), which would crash the comprehension with
+            # "'NoneType' object has no attribute 'get'" and surface as a
+            # provider error on launch. Skip them — a None entry carries
+            # no playlist data anyway.
+            if p is not None
+            # Filter RDAMVM-prefixed IDs: these are YouTube auto-radio
+            # playlists (RDAMVM<11-char-video-id>). ytmusicapi's
+            # get_playlist CANNOT fetch them (returns "No content returned
+            # by the server"), so including them in yt_lists would make
+            # the lazy-load path fire get_playlist on them on every focus,
+            # surfacing a provider error. They need get_watch_playlist
+            # (radio) instead, which the Home/Explore/Charts play paths
+            # already handle — but the Library tab shouldn't show them at
+            # all (they're not real library playlists).
+            and not p.get("playlistId", "").startswith("RDAMVM")
         ]}
     if cmd == "get_playlist":
         # Load the first 100 tracks (one page, ~1-2s). The previous limit=None
@@ -470,6 +494,22 @@ def handle(cmd, arg, ytm):
                         "browse_id": it.get("browseId"),
                     })
                 out.append({"title": sec.get("title", ""), "items": items})
+            # Diagnostic: log auth mode + first shelf titles to the sidecar
+            # log so we can tell whether the home feed is personalized (authed)
+            # or regional (guest/partial-auth). The auth mode is inferred from
+            # the Cookie header presence, not from ytmusicapi's auth_type
+            # (which we don't expose here).
+            _auth_mode = "guest"
+            if _browser_name():
+                _auth_mode = f"browser:{_browser_name()}"
+            elif _cookie_pair()[0]:
+                _auth_mode = "pasted-cookies"
+            _shelf_titles = [s.get("title", "?") for s in out[:5]]
+            sys.stderr.write(
+                f"[sidecar] home auth={_auth_mode} sections={len(out)} "
+                f"titles={_shelf_titles}\n"
+            )
+            sys.stderr.flush()
             return {"home_sections": out}
         except TimeoutError:
             return {"home_sections": []}

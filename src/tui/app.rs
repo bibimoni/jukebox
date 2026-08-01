@@ -1318,7 +1318,7 @@ impl App {
             status_toast: None,
             status_toast_at: None,
             player_bar_state: crate::tui::view::player_bar_big::PlayerBarState::default(),
-            sidebar_visible: true,
+            sidebar_visible: keymap.config.ui.sidebar_visible,
             playlist_col: PlaylistColumnState::default(),
             pane_workspace: crate::tui::pane::PaneWorkspace::new(),
             windows: crate::tui::window::Windows::default(),
@@ -1399,15 +1399,31 @@ impl App {
                 // still shows SOMETHING instead of "nothing playing" while
                 // audio is clearly playing.
                 match self.yt_session.as_ref().and_then(|s| s.track_for(video_id)) {
-                    Some(rt) => Some(NowPlayingView {
-                        title: rt.title.clone(),
-                        artist: rt.artist.clone(),
-                        album: rt.album.clone(),
-                        source: ts.clone(),
-                        bit_depth: 0,
-                        sample_rate_hz: rt.fmt.as_ref().map(|f| f.sample_rate).unwrap_or(48000),
-                        fmt: rt.fmt.clone(),
-                    }),
+                    Some(rt) => {
+                        // Prefer the url_cache's fmt (tier source of truth —
+                        // premium wins when present) over track_cache's fmt,
+                        // which can lag when a track is re-cached by Home/
+                        // search AFTER its premium resolve already filled the
+                        // url_cache. Without this, the statusline / Now
+                        // Playing deck would show 129k forever even after the
+                        // 256k premium URL landed (send_resolve_premium is a
+                        // no-op when premium is already cached, so
+                        // track_cache.fmt is never re-filled).
+                        let fmt = self
+                            .yt_session
+                            .as_ref()
+                            .and_then(|s| s.cache_fmt_for(video_id))
+                            .or_else(|| rt.fmt.clone());
+                        Some(NowPlayingView {
+                            title: rt.title.clone(),
+                            artist: rt.artist.clone(),
+                            album: rt.album.clone(),
+                            source: ts.clone(),
+                            bit_depth: 0,
+                            sample_rate_hz: fmt.as_ref().map(|f| f.sample_rate).unwrap_or(48000),
+                            fmt,
+                        })
+                    }
                     None => {
                         // No cached metadata — the track is playing but the
                         // session's track_cache doesn't have it. Show
@@ -2220,6 +2236,14 @@ impl App {
         // Mirror `play_selected`: clear the dead-set on a context switch, then
         // push the current playback to history so a subsequent `prev()` returns.
         self.dead.clear();
+        // Clear any stale pending playlist selection: if the user previously
+        // picked a playlist (which set pending_discover_play + fired
+        // get_playlist), and then picks a TRACK before the playlist response
+        // lands, the stale pending_discover_play would fire pending_discover_start
+        // when the response arrives — overriding the user's new selection with
+        // the playlist's first track. Clearing here ensures the user's latest
+        // pick wins.
+        self.pending_discover_play = None;
         if let Some(np) = self.now_playing.clone() {
             self.transport
                 .history
@@ -3549,6 +3573,7 @@ impl App {
                             scope,
                             crate::yt::session::ErrorScope::Search(_)
                                 | crate::yt::session::ErrorScope::Resolve
+                                | crate::yt::session::ErrorScope::Watch
                         )
                     });
                     if !is_scoped_only {
@@ -3653,13 +3678,17 @@ impl App {
                         .items
                         .iter()
                         .map(|it| {
-                            if let Some(pid) = &it.playlist_id {
-                                crate::tui::view::home::HomeItem::playlist(
-                                    pid.clone(),
-                                    it.title.clone(),
-                                    false,
-                                )
-                            } else if let Some(vid) = &it.video_id {
+                            // Check video_id FIRST: ytmusicapi's get_home() returns
+                            // BOTH video_id and playlist_id for tracks (the
+                            // playlist_id is RDAMVM<video_id> — the radio auto-mix,
+                            // NOT a standalone playlist). Checking playlist_id
+                            // first would treat every track as a playlist, so
+                            // pressing Enter on a track would fire
+                            // send_get_playlist("RDAMVM<vid>") instead of
+                            // resolving the track — the user would hear a
+                            // different track (the playlist's first entry) or
+                            // nothing (RDAMVM is rejected by the guard).
+                            if let Some(vid) = &it.video_id {
                                 let artist = it.artist.clone().unwrap_or_default();
                                 // Cache the track metadata in the session so
                                 // `track_for(video_id)` resolves when the
@@ -3678,6 +3707,15 @@ impl App {
                                     vid.clone(),
                                     it.title.clone(),
                                     artist,
+                                    false,
+                                )
+                            } else if let Some(pid) = &it.playlist_id {
+                                // No video_id → standalone playlist (PL..., RDCL...,
+                                // LM..., etc.). These are real playlists, not
+                                // radio auto-mixes.
+                                crate::tui::view::home::HomeItem::playlist(
+                                    pid.clone(),
+                                    it.title.clone(),
                                     false,
                                 )
                             } else if let Some(bid) = &it.browse_id {

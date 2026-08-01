@@ -1,0 +1,35 @@
+1:Artists │ 2:Playlists │ 3:Queue │ 4:YouTube                                                                              Artists
+VIEWS                      │┏Artists━━━━━━━━━━━━━━━┓┌Albums────────────────────┐┌Tracks──────────────────────────────────────────┐
+›   1 Artists              │┃▸ 40mP                ┃│Cosmic Princess Kaguya!   ││▸  1 Remember — yuigot               24bit-48kHz│
+›   2 Playlists            │┃  9Lana               ┃│                          ││   2 Starry Sea — Aqu3ra             24bit-48kHz│
+›   3 Queue                │┃  AIscream            ┃│                          ││   3 Watashiwa Watashino Kotoga Suki — Honeywor…│
+›   4 YouTube              │┃  AKASAKI             ┃│                          ││   4 World is Mine (Kaguya&Yachiyo Runami ver.)…│
+────────────────────────   │┃  AKUGETSU            ┃│                          ││   5 Ex-Otogibanashi — ryo (supercell) 24bit-48…│
+DISCOVER                   │┃  AMAYA IKKYU         ┃│                          ││   6 Happy Synthesizer (Cover) — Kaguya(cv.Yuko…│
+♫   H Home                 │┃  ASK                 ┃│                          ││   7 A Symphony of Moments — 40mP    24bit-48kHz│
+✦   S Discover             │┃  AZKi                ┃│                          ││   8 Reply — KZ                      24bit-48kHz│
+◎ :radio Radio             │┃  Ado                 ┃│                          ││   9 ray (Cosmic Princess Kaguya! Version) — Ka…│
+◆ :gen Generator           │┃  Aimer               ┃│                          ││  10 Melt (Kaguya ver.) [CPK! Remix] — ryo (sup…│
+────────────────────────   │┃  Aina The End        ┃│                          ││                                                │
+TOOLS                      │┃  Aizo (CV:Nobunaga S…┃│                          ││                                                │
+/   / Search               │┃  Aizo Shibasaki (CV:…┃│                          ││                                                │
+!   D Diagnostics          │┃  Aizo from LIP       ┃│                          ││                                                │
+?   ? Help                 │┃  Akari Hayasaka (CV:…┃│                          ││                                                │
+                           │┃  Amatsuki            ┃│                          ││                                                │
+                           │┃  Anamanaguchi        ┃│                          ││                                                │
+                           │┃  Angela Aki          ┃│                          ││                                                │
+                           │┗━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────────┘└────────────────────────────────────────────────┘
+──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+╭─ NOW PLAYING ────────────────────────────────────────────────────────────────────────────────────┬─ Up Next ───────────────────╮
+│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀Aimai                                                                             │Queue is empty               │
+│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀9Lana                                                                             │                             │
+│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀Aimai                                                                             │                             │
+│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀LOCAL · 24-bit · 48 kHz                                                           │                             │
+│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀⏸ PAUSED  [Space] Play                                                            │                             │
+│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀0:00  ────────────────────────────────────────────────────────────  0:00          │                             │
+│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀[←] Previous   [Space] Play   [→] Next   Vol 70% ▰▰▰▰▰▰▰▱▱▱                       │                             │
+│▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀Shuffle: Off   Repeat: Off   Continue: Off                                        │                             │
+│                LOCAL                                                                             │[Q] Open queue               │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────┴─────────────────────────────╯
+VIEW: local · SOURCE: local [Y —]                                                                                                 
+Space resume · q quit · ? help · 1-4 view · > < next prev · M pref · / search                                                     

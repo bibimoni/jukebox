@@ -24,7 +24,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context as _, Result};
-use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
+use crossterm::event::{
+    self, DisableFocusChange, EnableFocusChange, Event, KeyEvent, KeyEventKind,
+};
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -42,10 +44,14 @@ use crate::tui::{input, view};
 /// SIGTSTP/SIGCONT flags are checked at a responsive cadence.
 const POLL_TIMEOUT_MS: u64 = 150;
 
-/// How often to poll tmux for pane-active state. Spawning the tmux subprocess
-/// on every tick (~6.7 Hz) is wasteful; once a second is responsive enough
-/// for the user-visible "image clears when I switch panes" behavior.
-const PANE_ACTIVE_POLL_MS: u64 = 1000;
+/// How often to poll tmux for pane-active state as a FALLBACK when focus
+/// events are unavailable. Spawning the tmux subprocess on every tick
+/// (~6.7 Hz) is wasteful; 200ms is responsive enough for the user-visible
+/// "image clears when I switch panes" behavior when `Event::FocusLost`
+/// isn't delivered (non-tmux, or tmux without `focus-events on`). When
+/// focus events ARE delivered, the poll is redundant — `FocusLost` clears
+/// the image instantly (0ms) and the poll just confirms the state.
+const PANE_ACTIVE_POLL_MS: u64 = 200;
 
 /// Global slot holding the captured CoreAudio format, so the panic hook (which
 /// has no closure capture of `run`'s locals) can restore it. Set once at the
@@ -83,6 +89,7 @@ fn cleanup_terminal() -> Result<()> {
     // Best-effort Kitty image clear. Ignored when Kitty isn't detected or
     // when no image was placed — `write_kitty_clear` is a no-op in those cases.
     let _ = kitty_gfx::write_kitty_clear(&mut stdout);
+    let _ = queue!(stdout, DisableFocusChange);
     queue!(stdout, crossterm::event::DisableMouseCapture)?;
     queue!(stdout, LeaveAlternateScreen)?;
     let _ = disable_raw_mode();
@@ -112,7 +119,7 @@ fn cleanup_audio() {
 /// a one-level rotation that keeps the log bounded without losing the most
 /// recent history. Callers should pass the line through [`redact`] first so
 /// cookie/token secrets never reach disk.
-fn log_to_file(line: &str) {
+pub fn log_to_file(line: &str) {
     let Some(cache) = dirs::cache_dir() else {
         return;
     };
@@ -363,7 +370,21 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
     let mut stdout = std::io::stdout();
     enable_raw_mode().context("enabling raw mode")?;
     enter_alt_screen()?;
-    // Flush the queued enter-alt-screen + mouse-capture commands.
+    // Enable focus events (xterm `\x1b[?1004h`) so the terminal sends
+    // `Event::FocusGained`/`Event::FocusLost` when our pane gains/loses
+    // focus. In tmux, this also requires `set-option focus-events on` so
+    // tmux forwards the events to the pane instead of swallowing them.
+    // We set it best-effort — if it fails, the 200ms tmux-poll fallback
+    // still catches the transition (just less responsive).
+    let _ = execute!(stdout, EnableFocusChange);
+    if kitty_gfx::is_tmux() {
+        let _ = std::process::Command::new("tmux")
+            .arg("set-option")
+            .arg("focus-events")
+            .arg("on")
+            .output();
+    }
+    // Flush the queued enter-alt-screen + mouse-capture + focus-change commands.
     stdout.flush().context("flushing terminal setup")?;
 
     // Guard must live from the moment raw + alt-screen are both enabled, so any
@@ -465,10 +486,11 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
             }
         }
 
-        // Poll tmux for pane-active state every ~1s. When our pane is no
-        // longer active, clear the Kitty image so it doesn't overlay the
-        // now-active pane. We keep the previous pane_active value across
-        // ticks so we only clear on the true→false transition.
+        // Poll tmux for pane-active state as a FALLBACK. When focus events
+        // (FocusLost/FocusGained) are delivered, this poll is redundant — the
+        // event handler updates `pane_active` instantly. The poll catches
+        // the case where focus events aren't available (non-tmux, or tmux
+        // without `focus-events on`) so the image still clears within ~200ms.
         let now = std::time::Instant::now();
         if now.duration_since(last_pane_check).as_millis() as u64 >= PANE_ACTIVE_POLL_MS {
             pane_active = kitty_gfx::tmux_pane_active();
@@ -509,6 +531,28 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
                     handle_key_event(app, k);
                 }
                 Event::Mouse(m) => input::handle_mouse(app, m),
+                Event::FocusLost => {
+                    // Our pane lost focus (user switched tmux panes, or the
+                    // terminal window lost focus). Clear the image instantly
+                    // — no waiting for the 200ms poll fallback. Reset
+                    // last_pane_check so the poll doesn't immediately
+                    // re-query and possibly flip back to active.
+                    pane_active = false;
+                    last_pane_check = std::time::Instant::now();
+                    if image_placed {
+                        let mut stdout = std::io::stdout();
+                        let _ = kitty_gfx::write_kitty_clear(&mut stdout);
+                        image_placed = false;
+                        last_placed_rect = None;
+                        last_png_ptr = None;
+                    }
+                }
+                Event::FocusGained => {
+                    // Our pane regained focus. The normal draw path below
+                    // will re-place the image on the next tick.
+                    pane_active = true;
+                    last_pane_check = std::time::Instant::now();
+                }
                 Event::Resize(_, _) => {
                     // Clear any placed Kitty image so it doesn't linger at
                     // the old position after the layout changes.

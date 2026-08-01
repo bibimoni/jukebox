@@ -141,9 +141,18 @@ fn spinner_glyph(app: &App) -> &'static str {
 /// Source-aware: a LOCAL track is never "buffering" — local files resolve
 /// synchronously, so a paused local track must NOT show `[BUFFERING]` just
 /// because the YouTube session happens to be resolving something unrelated.
+///
+/// Paused vs buffering: a Remote track that isn't playing because the user
+/// pressed Space (paused) must NOT show as buffering — even if a background
+/// premium preload is in flight. `pause_started_at` distinguishes the two
+/// states: when set, the player was explicitly paused by the user.
 fn is_buffering(app: &App) -> bool {
     if app.pending_play.is_some() {
         return true;
+    }
+    // A paused track is not buffering, even if a background resolve is running.
+    if app.pause_started_at.is_some() {
+        return false;
     }
     matches!(
         app.now_playing,

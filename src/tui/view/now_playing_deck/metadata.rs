@@ -83,17 +83,24 @@ pub fn display_metadata(app: &App) -> Option<DisplayMetadata> {
     })
 }
 
-/// Render up to 4 metadata rows into `area`. Each row is `Length(1)`.
-/// The caller passes a `Rect` of height >= 4; unused rows are left
-/// blank (terminal-default). The rows are:
+/// Render metadata rows into `area`. Each row is `Length(1)`. The caller
+/// passes a `Rect` of height >= 4; unused rows are left blank
+/// (terminal-default). The rows are:
 ///
-/// - Row 0: artist (dim, BOLD)
-/// - Row 1: title (accent, BOLD) — wrapped from row 1 if too long
-/// - Row 2: album (text) or title-continuation
-/// - Row 3: quality badges (dim) — hidden when unknown
+/// - Title (accent, BOLD) — 1 or 2 rows (wrapped when too long)
+/// - Artist (dim, BOLD) — 1 row
+/// - Secondary title (text) — 0-1 rows
+/// - Album (text) — 0-1 rows
+/// - Quality badges (dim) — **always the last row when present**
 ///
-/// The component hides `album` when `None`/empty and hides the quality
-/// row when no metadata is known. It never displays `--bit / -- kHz`.
+/// ## Quality priority
+///
+/// The quality row is RESERVED first (the last row of `area`) and is
+/// never pushed off by a long title or album. The remaining rows are
+/// filled top-down with title → artist → secondary → album, each
+/// skipped or truncated when there isn't room. This ensures the quality
+/// badge (which updates from 129k to 256k on the premium upgrade) is
+/// always visible to the user.
 pub fn render_metadata(f: &mut Frame, area: Rect, app: &App) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -129,10 +136,26 @@ pub fn render_metadata(f: &mut Frame, area: Rect, app: &App) {
     let artist = &metadata.artist;
     let album = &metadata.album;
 
+    // Reserve the LAST row for quality so it's never pushed off by a
+    // long title or album. The quality badge updates from 129k → 256k
+    // when the premium URL lands, so it MUST always be visible.
+    let quality_line = build_quality_line(&metadata, &quality_style);
+    let quality_row = if quality_line.is_some() {
+        Some(area.height.saturating_sub(1))
+    } else {
+        None
+    };
+    let meta_end = if quality_row.is_some() {
+        area.height.saturating_sub(1)
+    } else {
+        area.height
+    };
+
     let mut row_idx = 0u16;
 
-    // Row 0+: title (accent, BOLD). Wrap across 2 lines when too long.
-    if !title.is_empty() && row_idx < area.height {
+    // Row 0+: title (accent, BOLD). Wrap across 2 lines when too long
+    // AND there's room for at least title+artist+quality.
+    if !title.is_empty() && row_idx < meta_end {
         let title_w = disp_width(title);
         if title_w <= width {
             f.render_widget(
@@ -141,31 +164,45 @@ pub fn render_metadata(f: &mut Frame, area: Rect, app: &App) {
             );
             row_idx += 1;
         } else {
-            // First line: truncated with ellipsis.
-            let first = crate::tui::view::player_bar::truncate_title(title, width);
-            f.render_widget(
-                Paragraph::new(Line::from(vec![Span::styled(first, title_style)])),
-                Rect::new(area.x, area.y + row_idx, area.width, 1),
-            );
-            row_idx += 1;
-            // Second line: the remainder, hard-clipped to width.
-            if row_idx < area.height {
-                let first_len = width.saturating_sub(1); // the ellipsis
-                let remainder = clip_after_width(title, first_len);
-                let second = clip_to_width(&remainder, width);
-                if !second.is_empty() {
-                    f.render_widget(
-                        Paragraph::new(Line::from(vec![Span::styled(second, title_style)])),
-                        Rect::new(area.x, area.y + row_idx, area.width, 1),
-                    );
-                    row_idx += 1;
+            // Title is too long. Only wrap to 2 lines if there's room
+            // for at least 1 more metadata row (artist) after the wrap.
+            // Otherwise truncate to 1 line so artist + quality still fit.
+            let can_wrap = row_idx + 2 < meta_end || (row_idx + 2 == meta_end && artist.is_empty());
+            if can_wrap {
+                // First line: truncated with ellipsis.
+                let first = crate::tui::view::player_bar::truncate_title(title, width);
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![Span::styled(first, title_style)])),
+                    Rect::new(area.x, area.y + row_idx, area.width, 1),
+                );
+                row_idx += 1;
+                // Second line: the remainder, hard-clipped to width.
+                if row_idx < meta_end {
+                    let first_len = width.saturating_sub(1); // the ellipsis
+                    let remainder = clip_after_width(title, first_len);
+                    let second = clip_to_width(&remainder, width);
+                    if !second.is_empty() {
+                        f.render_widget(
+                            Paragraph::new(Line::from(vec![Span::styled(second, title_style)])),
+                            Rect::new(area.x, area.y + row_idx, area.width, 1),
+                        );
+                        row_idx += 1;
+                    }
                 }
+            } else {
+                // Not enough room for 2-line title — truncate to 1 line.
+                let first = crate::tui::view::player_bar::truncate_title(title, width);
+                f.render_widget(
+                    Paragraph::new(Line::from(vec![Span::styled(first, title_style)])),
+                    Rect::new(area.x, area.y + row_idx, area.width, 1),
+                );
+                row_idx += 1;
             }
         }
     }
 
     // Next row: artist (dim, BOLD). Skip if empty.
-    if !artist.is_empty() && row_idx < area.height {
+    if !artist.is_empty() && row_idx < meta_end {
         let clipped = crate::tui::view::player_bar::truncate_title(artist, width);
         f.render_widget(
             Paragraph::new(Line::from(vec![Span::styled(clipped, artist_style)])),
@@ -177,7 +214,7 @@ pub fn render_metadata(f: &mut Frame, area: Rect, app: &App) {
     // Structured translated/secondary title, when a conservative source-title
     // normalization recognized one. It never displaces the primary title.
     if let Some(secondary) = &metadata.secondary_title {
-        if row_idx < area.height {
+        if row_idx < meta_end {
             let clipped = crate::tui::view::player_bar::truncate_title(secondary, width);
             f.render_widget(
                 Paragraph::new(Line::from(vec![Span::styled(clipped, album_style)])),
@@ -189,25 +226,21 @@ pub fn render_metadata(f: &mut Frame, area: Rect, app: &App) {
 
     // Row: album (text). Skip if None or empty.
     if let Some(album_str) = &album {
-        if !album_str.is_empty() && row_idx < area.height {
+        if !album_str.is_empty() && row_idx < meta_end {
             let clipped = crate::tui::view::player_bar::truncate_title(album_str, width);
             f.render_widget(
                 Paragraph::new(Line::from(vec![Span::styled(clipped, album_style)])),
                 Rect::new(area.x, area.y + row_idx, area.width, 1),
             );
-            row_idx += 1;
         }
     }
 
-    // Row: quality badges. Hide entirely when unknown.
-    let quality_line = build_quality_line(&metadata, &quality_style);
-    if let Some(line) = quality_line {
-        if row_idx < area.height {
-            f.render_widget(
-                Paragraph::new(line),
-                Rect::new(area.x, area.y + row_idx, area.width, 1),
-            );
-        }
+    // Quality row — always rendered at the reserved last row.
+    if let (Some(q_row), Some(line)) = (quality_row, quality_line) {
+        f.render_widget(
+            Paragraph::new(line),
+            Rect::new(area.x, area.y + q_row, area.width, 1),
+        );
     }
 }
 

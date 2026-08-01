@@ -255,7 +255,7 @@ fn compact_pane_uses_compact_mode_words() {
 #[test]
 fn pane_breakpoints_use_renderable_deck_heights_and_cap_empty_space() {
     let cases = [
-        (120, 11, "Up Next"),
+        (120, 12, "Up Next"),
         (80, 12, "Up next:"),
         (60, 7, "Continue Off"),
         (45, 3, "Resume"),
@@ -272,7 +272,7 @@ fn pane_breakpoints_use_renderable_deck_heights_and_cap_empty_space() {
     let mut app = resumable_youtube_app();
     let output = render_now_playing_module(&mut app, 160, 30);
     assert!(
-        output.lines().skip(11).all(|line| line.trim().is_empty()),
+        output.lines().skip(12).all(|line| line.trim().is_empty()),
         "wide pane chrome must stop after its content instead of enclosing empty rows:\n{output}"
     );
 }
@@ -314,7 +314,7 @@ fn actual_pane_renderer_is_ascii_clean() {
     app.source_mode = SourceMode::Youtube;
     app.yt_state = YtState::Ready;
     let mut outputs = Vec::new();
-    for (width, height) in [(120, 11), (100, 12), (70, 20), (45, 3)] {
+    for (width, height) in [(120, 12), (100, 12), (70, 20), (45, 3)] {
         outputs.push(render_now_playing_module_with_focus_unlocked(
             &mut app, width, height, true,
         ));
@@ -333,7 +333,7 @@ fn actual_pane_renderer_is_ascii_clean() {
 #[test]
 fn wide_up_next_uses_context_when_manual_queue_is_empty() {
     let mut app = playing_context_app();
-    let output = render_now_playing_module(&mut app, 120, 11);
+    let output = render_now_playing_module(&mut app, 120, 12);
     assert!(output.contains("Second"), "{output}");
     assert!(!output.contains("Queue is empty"), "{output}");
 }
@@ -342,7 +342,7 @@ fn wide_up_next_uses_context_when_manual_queue_is_empty() {
 fn pane_workspace_routes_responsive_now_playing_matrix() {
     for (width, height, expected) in [
         (160, 30, "Up Next"),
-        (120, 11, "Up Next"),
+        (120, 12, "Up Next"),
         (100, 12, "Up next:"),
         (80, 12, "Up next:"),
         (70, 20, "Continue Off"),

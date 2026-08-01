@@ -749,8 +749,9 @@ fn deck_geometry_minimal_is_all_zero() {
 
 #[test]
 fn deck_geometry_wide_matches_visible_controls() {
-    let app = app_with_track(Box::new(StubPlayer::default()));
-    let g = geometry(Rect::new(0, 0, 140, 11), &app);
+    let mut app = app_with_track(Box::new(StubPlayer::default()));
+    app.player_bar_state.mode = jukebox::tui::view::player_bar_big::PlayerBarMode::Big;
+    let g = geometry(Rect::new(0, 0, 140, 12), &app);
     assert!(g.progress.width > 0);
     assert!(g.previous.width > 0);
     assert!(g.play_pause.width > 0);
@@ -823,7 +824,7 @@ fn progress_uses_wall_clock_for_hires_local() {
 fn ordinary_cells_keep_terminal_default_background_at_every_breakpoint() {
     let app = app_with_track(Box::new(StubPlayer::default()));
     for (w, h, bp) in [
-        (130, 10, Breakpoint::Wide),
+        (130, 12, Breakpoint::Wide),
         (100, 12, Breakpoint::Medium),
         (70, 7, Breakpoint::Compact),
         (45, 3, Breakpoint::Minimal),

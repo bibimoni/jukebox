@@ -203,12 +203,23 @@ fn main() -> anyhow::Result<()> {
                 // (fresh install or schema migration).
                 if let Some(dto) = layout.windows {
                     app.windows = dto.into();
-                    // Sync app.pane_workspace to the active window's workspace.
+                    // Sync app.pane_workspace and app.view / yt_view.tab to the
+                    // active window's focused pane module. Without this, the
+                    // tab bar highlights the saved window while the content
+                    // area still renders the default Artists view.
                     app.pane_workspace = app.windows.active().pane_workspace.clone();
+                    let module = jukebox::tui::pane::input::focused_module(&app.pane_workspace);
+                    if let Some(view) = jukebox::tui::pane::input::module_to_view(module) {
+                        app.view = view;
+                    }
+                    if let Some(tab) = jukebox::tui::pane::input::module_to_yt_tab(module) {
+                        app.yt_view.tab = tab;
+                    }
                 } else if let Some(dto) = layout.pane_workspace {
                     // Backward compat: old state without windows field.
                     app.pane_workspace = dto.into();
-                    app.windows.slots[0].as_mut().unwrap().pane_workspace = app.pane_workspace.clone();
+                    app.windows.slots[0].as_mut().unwrap().pane_workspace =
+                        app.pane_workspace.clone();
                 }
                 // RC11-DEF-014: restore the last-played track + position so a
                 // "resume" hint can show and `resume_last()` (R / Enter on the
@@ -279,7 +290,16 @@ fn main() -> anyhow::Result<()> {
                     // get_watch_playlist to fetch the radio queue (which
                     // caches track metadata) after the browser re-spawn
                     // completes. The hint will update when the metadata lands.
-                    app.pending_metadata_fetch = Some(id.clone());
+                    // ONLY fire when the title isn't already cached — if we
+                    // already have the real title (from track_cache or
+                    // context_tracks), the watch_playlist is unnecessary and
+                    // would surface a spurious error when the video is
+                    // unavailable (ytmusicapi raises "No content returned by
+                    // the server. Ensure you have access to RDAMVM<video_id>"
+                    // which would show as yt_error on every launch).
+                    if title == "previous track" {
+                        app.pending_metadata_fetch = Some(id.clone());
+                    }
                     // Re-fetch the source YouTube playlist so ALL context
                     // tracks get real titles (not "Loading…"). The previous
                     // session may have saved context tracks with empty titles
@@ -414,11 +434,14 @@ fn main() -> anyhow::Result<()> {
                 // Spawn failed (no python3 / missing script) and no cached
                 // lists — a hard failure, not retryable. The user needs :yt
                 // setup or an environment fix, not :yt auth or R.
+                //
+                // With workspace windows, the active window's focused pane
+                // drives app.view; we do NOT fall back to Artists here because
+                // that would desync the breadcrumb/tab bar from the rendered
+                // pane content (e.g. a saved YouTube pane still renders as
+                // YouTube while the top bar claims Artists).
                 app.yt_state = jukebox::yt::state::YtState::Failed;
                 app.yt_error = Some("YT sidecar could not start — run :yt setup".into());
-                if app.view == View::Youtube {
-                    app.view = View::Artists;
-                }
             }
             // else: session is None but cached lists exist — load_yt_lists_from_cache
             // already set ReadyStale; leave the cached lists visible.

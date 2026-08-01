@@ -283,7 +283,7 @@ pub struct LayoutState {
 }
 
 fn default_sidebar_visible() -> bool {
-    true
+    false
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -354,7 +354,7 @@ impl Default for LayoutState {
             last_cursor_playlist: 0,
             player_bar_mode: "mini".to_string(),
             track_layout_mode: "table".to_string(),
-            sidebar_visible: true,
+            sidebar_visible: false,
             player_bar_hidden: false,
             playlist_col: PlaylistColState::default(),
             pane_workspace: None,

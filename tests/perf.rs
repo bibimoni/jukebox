@@ -218,6 +218,63 @@ fn track_cache_dedup_does_not_grow() {
 }
 
 // ---------------------------------------------------------------------------
+// cache_track preserves fmt on re-cache: a track that already has a fmt
+// from a prior resolve (fast or premium) must NOT have it reset to None
+// when re-cached by a later search/get_playlist/Home selection. Without
+// this, selecting a preloaded (premium-resolved) track from Home would
+// discard the premium tier info and the statusline would show 129k
+// forever (send_resolve_premium is a no-op when premium is cached, so
+// track_cache.fmt is never re-filled).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cache_track_preserves_fmt_on_recache() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("fake.py");
+    std::fs::write(&script, "import sys\nfor line in sys.stdin:\n pass\n").unwrap();
+    let mut session = Session::spawn(std::path::Path::new("python3"), &script, None).unwrap();
+    // First cache: fmt is None (no resolve yet).
+    session.cache_track_pub(&RemoteTrackSummary {
+        video_id: "vid1".into(),
+        title: "Song".into(),
+        artist: "Artist".into(),
+        album: None,
+        dur: None,
+        isrc: None,
+    });
+    // Simulate a premium resolve landing: set fmt to 256k.
+    let fmt = jukebox::source::StreamFormat {
+        codec: "AAC".into(),
+        abr: 256,
+        sample_rate: 44100,
+        container: "m4a".into(),
+        premium: true,
+    };
+    session.track_cache.get_mut("vid1").unwrap().fmt = Some(fmt.clone());
+    // Re-cache the same track (as Home does when the user selects it).
+    // This MUST preserve the fmt — otherwise the statusline would show
+    // 129k forever after the premium URL already landed.
+    session.cache_track_pub(&RemoteTrackSummary {
+        video_id: "vid1".into(),
+        title: "Song (updated)".into(),
+        artist: "Artist (updated)".into(),
+        album: None,
+        dur: None,
+        isrc: None,
+    });
+    let cached = session.track_for("vid1").unwrap();
+    assert_eq!(cached.title, "Song (updated)");
+    assert_eq!(cached.artist, "Artist (updated)");
+    assert!(
+        cached.fmt.is_some(),
+        "fmt must be preserved on re-cache, got None"
+    );
+    let cached_fmt = cached.fmt.as_ref().unwrap();
+    assert_eq!(cached_fmt.abr, 256, "premium abr must survive re-cache");
+    assert!(cached_fmt.premium, "premium flag must survive re-cache");
+}
+
+// ---------------------------------------------------------------------------
 // Forever-loading fix: pinned tracks (the focused playlist's track_ids) must
 // NOT be evicted from track_cache. Without pinning, browsing enough playlists
 // fills the 256-entry cache and evicts a track STILL REFERENCED by a loaded

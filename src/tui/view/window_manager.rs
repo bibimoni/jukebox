@@ -14,7 +14,7 @@ use ratatui::{
 };
 
 use crate::tui::app::App;
-use crate::tui::view::theme::{is_ascii, h_line, Theme, ASCII_BORDER_SET};
+use crate::tui::view::theme::{h_line, is_ascii, Theme, ASCII_BORDER_SET};
 use crate::tui::window::MAX_WINDOWS;
 
 /// Render the window-manager overlay. Reads `app.overlay` (the
@@ -67,11 +67,9 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         let slot_num = format!("{}{}:", prefix, slot + 1);
         match &app.windows.slots[slot] {
             Some(w) => {
-                let label_display = if editing_label.is_some() && is_cursor {
-                    let buf = editing_label.as_ref().unwrap();
-                    format!("{}_", buf)
-                } else {
-                    w.label.clone()
+                let label_display = match (&editing_label, is_cursor) {
+                    (Some(buf), true) => format!("{}_", buf),
+                    _ => w.label.clone(),
                 };
                 let builtin_tag = if w.is_builtin { " [builtin]" } else { "" };
                 let move_tag = if pending_move.is_some() && is_cursor {
