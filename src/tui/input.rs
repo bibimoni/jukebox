@@ -342,7 +342,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         (KeyCode::Char('3'), m) if m == KeyModifiers::NONE => switch_view(app, View::Queue),
         (KeyCode::Char('4'), m) if m == KeyModifiers::NONE => switch_view(app, View::Youtube),
 
-        // Tab / Shift+Tab cycle view forward / backward.
+        // Tab / Shift+Tab cycle view forward / backward. Real terminals
+        // report Shift+Tab as `BackTab` (ESC[Z); synthetic events use
+        // Tab+SHIFT — accept both.
+        (KeyCode::BackTab, _) => cycle_view(app, false),
         (KeyCode::Tab, m) if m.contains(KeyModifiers::SHIFT) => cycle_view(app, false),
         (KeyCode::Tab, _) => cycle_view(app, true),
 
@@ -368,10 +371,10 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             }
         }
         (KeyCode::Char(','), _) => {
-            let _ = app.player.seek(-5.0);
+            app.seek_by(-5.0);
         }
         (KeyCode::Char('.'), _) => {
-            let _ = app.player.seek(5.0);
+            app.seek_by(5.0);
         }
         (KeyCode::Char('+'), _) => app.volume_up(),
         (KeyCode::Char('-'), _) => app.volume_down(),
@@ -392,9 +395,17 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         // `M` cycles the source mode Local → YouTube → Mixed → Local (never
         // stops playback).
         (KeyCode::Char('M'), _) => app.cycle_mode(),
-        // I.2: `P` toggles the big player bar preference.
+        // I.2: `P` toggles the big player bar preference. Below the big-bar
+        // minimum size the bar cannot appear, so show a toast and leave the
+        // preference alone instead of silently flipping hidden state.
         (KeyCode::Char('P'), _) => {
-            app.player_bar_state.big_pref = !app.player_bar_state.big_pref;
+            use crate::tui::view::player_bar_big::{BIG_MIN_HEIGHT, BIG_MIN_WIDTH};
+            let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+            if w < BIG_MIN_WIDTH || h < BIG_MIN_HEIGHT {
+                app.set_status_toast("big player bar needs 100x30+".into());
+            } else {
+                app.player_bar_state.big_pref = !app.player_bar_state.big_pref;
+            }
         }
         // I.5: `T` toggles the track-list layout (table <-> cards).
         (KeyCode::Char('T'), _) => {
@@ -468,10 +479,18 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
                 searching: false,
             });
         }
-        // `f` inline filter on the focused column (spec §5.4).
-        (KeyCode::Char('f'), _) => app.toggle_filter(),
+        // `f` inline filter on the focused column (spec §5.4). Only the
+        // filterable list columns (Artists col 0, Playlists col 0) accept it;
+        // elsewhere `f` is a no-op instead of opening a filter that narrows a
+        // different list or swallows typing with no visible effect.
+        (KeyCode::Char('f'), _)
+            if matches!(app.view, View::Artists | View::Playlists) && app.focus_col == 0 =>
+        {
+            app.toggle_filter();
+        }
         (KeyCode::Char('?'), _) => {
             app.help_scroll = 0;
+            app.help_from_home = false;
             app.overlay = Some(Overlay::Help);
         }
         (KeyCode::Char('a'), _) => {
@@ -520,7 +539,17 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent) {
         if matches!(app.overlay, Some(Overlay::YtAuth { .. })) {
             app.cancel_yt_auth();
         }
-        app.overlay = None;
+        if app.help_from_home && matches!(app.overlay, Some(Overlay::Help)) {
+            // Help was stacked on Home: Esc pops one layer (Help) and restores
+            // Home with its cursor/section intact.
+            app.help_from_home = false;
+            app.overlay = Some(Overlay::Home {
+                state: app.yt_view.home.clone(),
+            });
+        } else {
+            app.help_from_home = false;
+            app.overlay = None;
+        }
         // Drop any stashed play-saved index so a later confirm doesn't
         // play a stale playlist (RC11-DEF-065 cleanup).
         app.pending_play_saved_idx = None;
@@ -1077,7 +1106,7 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent) {
                     // Jump to the active line: compute active_idx the same way
                     // the render does (last line whose time <= position).
                     if let Some(crate::lyrics::Lyrics { lines, .. }) = content.as_ref() {
-                        let pos = app.player.position().unwrap_or(0.0);
+                        let pos = app.effective_position().unwrap_or(0.0);
                         let active = lines
                             .iter()
                             .enumerate()
@@ -1318,6 +1347,9 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent) {
                 KeyCode::Up | KeyCode::Char('k') => {
                     state.cursor_up();
                 }
+                KeyCode::BackTab => {
+                    state.section_prev();
+                }
                 KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                     state.section_prev();
                 }
@@ -1327,7 +1359,8 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent) {
                 KeyCode::Char('?') => {
                     // Stack help on top of Home so the user returns to Home
                     // after closing help (Esc closes help, restores Home).
-                    app.overlay = Some(Overlay::Home { state });
+                    app.yt_view.home = state.clone();
+                    app.help_from_home = true;
                     app.overlay = Some(Overlay::Help);
                     return;
                 }
@@ -1337,12 +1370,16 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent) {
                     // item (Track / Playlist / Mix / RadioSeed / ...) and
                     // starts the right playback / radio flow. The overlay is
                     // closed by `play_home_selection` on the synchronous paths.
+                    app.yt_view.home = state.clone();
                     app.overlay = Some(Overlay::Home { state });
                     app.play_home_selection();
                     return;
                 }
                 _ => {}
             }
+            // Keep the in-pane Home state (YouTube Home tab) in sync with the
+            // overlay navigation so both surfaces show the same selection.
+            app.yt_view.home = state.clone();
             app.overlay = Some(Overlay::Home { state });
         }
         // Radio overlay (`:radio`): +/- feedback, s skip, n/> next, c change
@@ -2219,48 +2256,163 @@ pub fn handle_mouse(app: &mut App, m: MouseEvent) {
 
 /// Deterministic mouse dispatcher for a known frame area.
 pub fn handle_mouse_in_area(app: &mut App, m: MouseEvent, area: ratatui::layout::Rect) {
+    // Modal overlays own the screen: ignore clicks and wheel scrolls while one
+    // is open so nothing behind the dialog changes playback or selection.
+    if app.overlay.is_some() {
+        return;
+    }
     match m.kind {
         MouseEventKind::ScrollUp => move_up(app),
         MouseEventKind::ScrollDown => move_down(app),
         MouseEventKind::Down(_) => {
-            // A single click — route to the player bar (transport/seek) or the
-            // browse columns. Drag is deliberately NOT routed: a held-drag used
-            // to scrub volume on every mouse-move, which jumped the level
-            // erratically. Volume is keyboard-only (+/-/m) now.
-            let bar = crate::tui::view::layout::player_bar_area(area);
+            // A single click — route to the player bar (transport/seek/volume/
+            // flags) or the sidebar/browse columns. Drag is deliberately NOT
+            // routed: a held-drag used to scrub volume on every mouse-move,
+            // which jumped the level erratically.
+            let bar = crate::tui::view::layout::player_bar_area_for(app, area);
             if let Some(bar) = bar.filter(|bar| rect_contains(*bar, m.column, m.row)) {
                 handle_player_bar_click(app, m.column, m.row, bar);
-            } else if bar.is_none_or(|bar| m.row < bar.y) {
-                handle_browse_click(app, m.column, m.row);
+                return;
             }
-            // clicks on the footer row are ignored
+            if bar.is_some_and(|bar| m.row >= bar.y) {
+                // Footer (and bar edges outside controls) ignored.
+                return;
+            }
+            use crate::tui::view::layout::{MIN_HEIGHT, MIN_WIDTH};
+            let full_layout = area.width >= MIN_WIDTH && area.height >= MIN_HEIGHT;
+            if full_layout && crate::tui::view::sidebar::is_visible(app, area.width) {
+                let sw = crate::tui::view::sidebar::sidebar_width(area.width);
+                if m.column < area.x + sw {
+                    let content_y = if area.height <= MIN_HEIGHT { 0 } else { 1 };
+                    if m.row >= area.y + content_y {
+                        if let Some(target) =
+                            crate::tui::view::sidebar::target_at(app, m.row - area.y - content_y)
+                        {
+                            dispatch_sidebar_target(app, target);
+                        }
+                    }
+                    return;
+                }
+            }
+            handle_browse_click(app, m.column, m.row, area);
         }
         _ => {}
     }
 }
 
-/// Click in the bottom 2-row player bar. Row 0 is the info line (now-playing
-/// text, transport glyphs, volume, mode flags); row 1 is the progress gauge.
-/// Only the transport glyphs and the progress gauge are clickable. The
-/// now-playing text and volume meter are intentionally not clickable, because
-/// coarse hit-testing there made a stray click jump volume to an arbitrary
-/// value.
+/// Dispatch a sidebar entry exactly like its matching keybinding.
+fn dispatch_sidebar_target(app: &mut App, target: crate::tui::view::sidebar::SidebarTarget) {
+    use crate::tui::view::sidebar::SidebarTarget as T;
+    match target {
+        T::ViewArtists => switch_view(app, View::Artists),
+        T::ViewPlaylists => switch_view(app, View::Playlists),
+        T::ViewQueue => switch_view(app, View::Queue),
+        T::ViewYoutube => switch_view(app, View::Youtube),
+        T::Home => app.open_home(),
+        T::Discover => app.open_discover(),
+        T::Radio => {
+            if let Some(track_id) = app.selected_track_id() {
+                app.start_radio_from_track(&track_id);
+            } else {
+                app.yt_status = Some("no track selected".into());
+                app.set_status_toast("no track selected".into());
+            }
+        }
+        T::Generator => app.open_generator(),
+        T::Publish => {
+            if let Some(name) = app
+                .playlists
+                .get(app.cursors.playlist)
+                .map(|p| p.name.clone())
+            {
+                app.open_publication(&name);
+            } else {
+                app.yt_status = Some("no playlist selected".into());
+                app.set_status_toast("no playlist selected".into());
+            }
+        }
+        T::Search => {
+            if app.view == View::Youtube {
+                app.yt_view.tab = YtTab::Search;
+            }
+            let scope = if app.view == View::Youtube {
+                crate::tui::app::SearchScope::Youtube
+            } else {
+                crate::tui::app::SearchScope::Local
+            };
+            app.overlay = Some(Overlay::Search {
+                input: String::new(),
+                results: Vec::new(),
+                cursor: 0,
+                scope,
+                submitted: None,
+                searching: false,
+            });
+        }
+        T::Help => {
+            app.help_scroll = 0;
+            app.help_from_home = false;
+            app.overlay = Some(Overlay::Help);
+        }
+        T::Diagnostics => {
+            app.overlay = Some(Overlay::Diagnostics);
+        }
+    }
+}
+
 fn rect_contains(rect: ratatui::layout::Rect, col: u16, row: u16) -> bool {
     col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom()
 }
 
+/// Seek the player by clicking a progress bar: the click column maps to a
+/// fraction of the track duration. Uses the effective position (backend
+/// position with wall-clock fallback) to compute the seek delta.
+fn seek_from_click(app: &mut App, col: u16, rect: ratatui::layout::Rect) {
+    let pct = (col.saturating_sub(rect.x) as f64 / rect.width.max(1) as f64).clamp(0.0, 1.0);
+    if let Some(dur) = app.player.duration() {
+        if dur > 0.0 {
+            app.seek_to(pct * dur);
+        }
+    }
+}
+
+/// Click in the player bar. Big mode uses the big bar's geometry (transport,
+/// progress, volume, and flag controls); mini mode keeps the original 2-row
+/// transport + progress behaviour.
 fn handle_player_bar_click(app: &mut App, col: u16, row: u16, area: ratatui::layout::Rect) {
+    if area.height >= crate::tui::view::player_bar_big::BIG_BAR_HEIGHT {
+        use crate::tui::view::player_bar_big::geometry_big;
+        let geo = geometry_big(area);
+        if rect_contains(geo.progress, col, row) {
+            seek_from_click(app, col, geo.progress);
+            return;
+        }
+        if rect_contains(geo.volume, col, row) {
+            let pct = (col.saturating_sub(geo.volume.x) as f64 / geo.volume.width.max(1) as f64)
+                .clamp(0.0, 1.0);
+            app.set_volume((pct * 100.0).round() as u8);
+            return;
+        }
+        if rect_contains(geo.previous, col, row) {
+            app.prev();
+        } else if rect_contains(geo.play_pause, col, row) {
+            app.toggle_pause();
+        } else if rect_contains(geo.next, col, row) {
+            app.next();
+        } else if rect_contains(geo.shuffle, col, row) {
+            app.cycle_shuffle();
+        } else if rect_contains(geo.repeat, col, row) {
+            app.cycle_repeat();
+        } else if rect_contains(geo.continue_mode, col, row) {
+            app.cycle_continue();
+        } else if rect_contains(geo.mode, col, row) {
+            app.cycle_mode();
+        }
+        return;
+    }
     let geo = crate::tui::view::player_bar::geometry(area);
     if rect_contains(geo.progress, col, row) {
-        let pct = (col.saturating_sub(geo.progress.x) as f64 / geo.progress.width.max(1) as f64)
-            .clamp(0.0, 1.0);
-        if let Some(dur) = app.player.duration() {
-            if dur > 0.0 {
-                let _ = app
-                    .player
-                    .seek(pct * dur - app.player.position().unwrap_or(0.0));
-            }
-        }
+        seek_from_click(app, col, geo.progress);
         return;
     }
     if rect_contains(geo.previous, col, row) {
@@ -2273,44 +2425,141 @@ fn handle_player_bar_click(app: &mut App, col: u16, row: u16, area: ratatui::lay
     }
 }
 
-/// Click in the browse area: map `col` to a focus column using `column_widths`
-/// and `row` to a rough row index in that column.
-fn handle_browse_click(app: &mut App, col: u16, row: u16) {
-    let cw = &app.column_widths;
-    let rail = cw.rail;
-    if col < rail {
-        // Clicked the rail: switch view by row.
-        match row {
-            0 => switch_view(app, View::Artists),
-            1 => switch_view(app, View::Playlists),
-            2 => switch_view(app, View::Queue),
-            3 => switch_view(app, View::Youtube),
-            _ => {}
+/// Approximate the narrow layout's browse-pane top row (tab bar + rule +
+/// breadcrumb + hint for multi-column views; tab bar + rule for Queue).
+fn narrow_browse_y(app: &App, area: ratatui::layout::Rect) -> u16 {
+    let chrome = if app.view == View::Queue { 2 } else { 4 };
+    area.y + chrome
+}
+
+/// Click in the browse area: map `(col, row)` to a focus column/cursor using
+/// the same sidebar/panel/rail geometry as `layout::draw`.
+fn handle_browse_click(app: &mut App, col: u16, row: u16, area: ratatui::layout::Rect) {
+    use crate::tui::view::layout::{MIN_HEIGHT, MIN_WIDTH, NARROW_MIN_HEIGHT, NARROW_MIN_WIDTH};
+    if area.width < NARROW_MIN_WIDTH || area.height < NARROW_MIN_HEIGHT {
+        return;
+    }
+    let narrow = area.width < MIN_WIDTH || area.height < MIN_HEIGHT;
+    if narrow {
+        let browse_y = narrow_browse_y(app, area);
+        let rail = app.column_widths.rail;
+        if col < area.x + rail {
+            let rrow = row.saturating_sub(browse_y);
+            match rrow {
+                0 => switch_view(app, View::Artists),
+                1 => switch_view(app, View::Playlists),
+                2 => switch_view(app, View::Queue),
+                3 => switch_view(app, View::Youtube),
+                _ => {}
+            }
+            return;
+        }
+        // Single pane shows only the focused column: keep focus_col unchanged
+        // and map the click row into the pane's list (top border row skipped).
+        if app.view == View::Youtube {
+            return;
+        }
+        if row < browse_y + 1 {
+            return;
+        }
+        let row_index = row - (browse_y + 1);
+        let len = focused_column_len(app);
+        if len > 0 {
+            set_focused_cursor(app, (row_index as usize).min(len - 1));
         }
         return;
     }
-    let col_no_rail = col - rail;
-    // Determine which focus column the click landed in based on cumulative
-    // widths. Subtract 1 for the header row.
-    let focus = if col_no_rail < cw.col1 {
-        0
-    } else if col_no_rail < (cw.col1 + cw.col2) {
-        match app.view {
-            View::Artists => 1,
-            _ => 1,
+
+    let content_y = if area.height <= MIN_HEIGHT { 0 } else { 1 };
+    let mut content_x = area.x;
+    let mut content_w = area.width;
+    if crate::tui::view::sidebar::is_visible(app, area.width) {
+        let sw = crate::tui::view::sidebar::sidebar_width(area.width);
+        if sw > 0 && area.width > sw {
+            content_x += sw;
+            content_w -= sw;
         }
-    } else {
-        match app.view {
-            View::Artists => 2,
-            _ => 1,
+    }
+    if col < content_x || col >= content_x + content_w {
+        return;
+    }
+    // Right now-playing panel: clicks there are ignored (not mapped to a
+    // hidden browse column).
+    if crate::tui::view::now_playing_panel::is_visible(content_w) {
+        let pw = crate::tui::view::now_playing_panel::PANEL_WIDTH;
+        if content_w > pw + 40 {
+            let main_w = content_w - pw;
+            if col >= content_x + main_w {
+                return;
+            }
         }
-    };
-    app.focus_col = focus;
-    let row_index = row.saturating_sub(1) as usize; // -1 for the column header
-    let len = focused_column_len_with_focus(app, focus);
-    if len > 0 {
-        let clamped = row_index.min(len - 1);
-        set_focused_cursor_with_focus(app, focus, clamped);
+    }
+    // Left rail is drawn only when the sidebar is not taking its place.
+    let mut main_x = content_x;
+    if !crate::tui::view::sidebar::is_visible(app, area.width) {
+        let rail = app.column_widths.rail;
+        if col < content_x + rail {
+            let rrow = row.saturating_sub(content_y);
+            match rrow {
+                0 => switch_view(app, View::Artists),
+                1 => switch_view(app, View::Playlists),
+                2 => switch_view(app, View::Queue),
+                3 => switch_view(app, View::Youtube),
+                _ => {}
+            }
+            return;
+        }
+        main_x += rail;
+    }
+    // Content ends above the separator rule + player bar. Ignore clicks on
+    // the tab bar, separator, or footer.
+    if row < content_y + 1 {
+        return;
+    }
+    let bar_y = crate::tui::view::layout::player_bar_area_for(app, area)
+        .map(|b| b.y)
+        .unwrap_or(area.bottom());
+    if row + 1 >= bar_y {
+        return;
+    }
+    let row_index = (row - (content_y + 1)) as usize;
+    let rel = col.saturating_sub(main_x);
+    let col1 = app.column_widths.col1;
+    let col2 = app.column_widths.col2;
+    match app.view {
+        View::Artists => {
+            let focus = if rel < col1 {
+                0
+            } else if rel < col1.saturating_add(col2) {
+                1
+            } else {
+                2
+            };
+            let len = focused_column_len_with_focus(app, focus);
+            app.focus_col = focus;
+            if len > 0 {
+                let clamped = row_index.min(len - 1);
+                set_focused_cursor_with_focus(app, focus, clamped);
+            }
+        }
+        View::Playlists => {
+            let focus = if rel < col1 { 0 } else { 1 };
+            let len = focused_column_len_with_focus(app, focus);
+            app.focus_col = focus;
+            if len > 0 {
+                let clamped = row_index.min(len - 1);
+                set_focused_cursor_with_focus(app, focus, clamped);
+            }
+        }
+        View::Queue => {
+            app.focus_col = 0;
+            let len = focused_column_len_with_focus(app, 0);
+            if len > 0 {
+                let clamped = row_index.min(len - 1);
+                set_focused_cursor_with_focus(app, 0, clamped);
+            }
+        }
+        View::Youtube => {}
     }
 }
 

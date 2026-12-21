@@ -381,6 +381,15 @@ fn filter_text_on(app: &App, col: usize) -> Option<&str> {
     })
 }
 
+/// Does `name` match the filter ONLY when that filter belongs to `col`?
+/// A filter opened on another column must never narrow this one.
+fn matches_filter_on(app: &App, col: usize, name: &str) -> bool {
+    match filter_text_on(app, col) {
+        Some(text) => name.to_lowercase().contains(&text.to_lowercase()),
+        None => true,
+    }
+}
+
 /// The left switcher rail. `1`/`2`/`3`/`4` rows highlight the active `View`
 /// with the accent color — the glyphs match the actual view-switch keys
 /// (the old `A`/`P`/`Q`/`Y` glyphs were mnemonic but didn't match the keys).
@@ -431,6 +440,14 @@ pub fn render_narrow(f: &mut Frame, area: Rect, app: &mut App) {
     render_rail(f, split[0], app, &theme);
     let pane = split[1];
 
+    // YouTube uses the tabbed in-pane view at every width (Home / Library /
+    // Search / Discover / Radio / Explore / Charts) instead of the old Miller
+    // columns, which hid the tab system at 80x24.
+    if app.view == View::Youtube {
+        super::yt_view::render_yt_view(f, pane, app);
+        return;
+    }
+
     let (title, lines): (String, Vec<Line>) = match app.view {
         View::Artists => match app.focus_col {
             0 => {
@@ -442,40 +459,58 @@ pub fn render_narrow(f: &mut Frame, area: Rect, app: &mut App) {
                 // names are visible without pressing `l`. The breadcrumb
                 // (layout.rs) already carries the "l → Albums" hint, so we
                 // don't repeat it here.
-                let mut lines: Vec<Line> = app
+                //
+                // Inline filter (col 0): narrow the artist list to matches and
+                // clamp the selection to the filtered length. A filter opened
+                // on another column is ignored.
+                let filter_text = filter_text_on(app, 0).map(|t| t.to_string());
+                let filtered: Vec<String> = app
                     .artists
                     .iter()
-                    .enumerate()
-                    .map(|(i, a)| {
-                        if i == app.cursors.artist {
-                            Line::from(Span::styled(a.clone(), theme.selected_style()))
-                        } else {
-                            Line::from(Span::styled(a.clone(), Style::default().fg(theme.text)))
-                        }
-                    })
+                    .filter(|a| matches_filter_on(app, 0, a))
+                    .cloned()
                     .collect();
-                let artist = app
-                    .artists
-                    .get(app.cursors.artist)
-                    .cloned()
-                    .unwrap_or_default();
-                let albums = app
-                    .albums_by_artist
-                    .get(&artist)
-                    .cloned()
-                    .unwrap_or_default();
-                if !albums.is_empty() {
-                    let dim = Style::default().fg(theme.dim);
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
-                        format!("Albums {} {artist}:", em_dash()),
-                        dim,
-                    )));
-                    for a in albums.iter().take(3) {
-                        lines.push(Line::from(Span::styled(format!("  {}", a.title), dim)));
+                if filtered.is_empty() && filter_text.is_some() {
+                    let text = filter_text.unwrap_or_default();
+                    (
+                        "Artists".into(),
+                        vec![Line::from(Span::styled(
+                            format!("no matches for '{text}'"),
+                            Style::default().fg(theme.dim),
+                        ))],
+                    )
+                } else {
+                    let cursor = app.cursors.artist.min(filtered.len().saturating_sub(1));
+                    let mut lines: Vec<Line> = filtered
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| {
+                            if i == cursor {
+                                Line::from(Span::styled(a.clone(), theme.selected_style()))
+                            } else {
+                                Line::from(Span::styled(a.clone(), Style::default().fg(theme.text)))
+                            }
+                        })
+                        .collect();
+                    let artist = filtered.get(cursor).cloned().unwrap_or_default();
+                    let albums = app
+                        .albums_by_artist
+                        .get(&artist)
+                        .cloned()
+                        .unwrap_or_default();
+                    if !albums.is_empty() {
+                        let dim = Style::default().fg(theme.dim);
+                        lines.push(Line::from(""));
+                        lines.push(Line::from(Span::styled(
+                            format!("Albums {} {artist}:", em_dash()),
+                            dim,
+                        )));
+                        for a in albums.iter().take(3) {
+                            lines.push(Line::from(Span::styled(format!("  {}", a.title), dim)));
+                        }
                     }
+                    ("Artists".into(), lines)
                 }
-                ("Artists".into(), lines)
             }
             1 => {
                 let artist = app
@@ -533,23 +568,45 @@ pub fn render_narrow(f: &mut Frame, area: Rect, app: &mut App) {
             }
         },
         View::Playlists => match app.focus_col {
-            0 => (
-                "Playlists".into(),
-                app.playlists
+            0 => {
+                // Inline filter (col 0): narrow the playlist list to matches
+                // and clamp the selection to the filtered length.
+                let filter_text = filter_text_on(app, 0).map(|t| t.to_string());
+                let filtered: Vec<&crate::tui::app::Playlist> = app
+                    .playlists
                     .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        // DEF-024: narrow layout must show the selected
-                        // playlist with the selection style.
-                        let style = if i == app.cursors.playlist {
-                            theme.selected_style()
-                        } else {
-                            Style::default().fg(theme.text)
-                        };
-                        Line::from(Span::styled(p.name.clone(), style))
-                    })
-                    .collect(),
-            ),
+                    .filter(|p| matches_filter_on(app, 0, &p.name))
+                    .collect();
+                if filtered.is_empty() && filter_text.is_some() {
+                    let text = filter_text.unwrap_or_default();
+                    (
+                        "Playlists".into(),
+                        vec![Line::from(Span::styled(
+                            format!("no matches for '{text}'"),
+                            Style::default().fg(theme.dim),
+                        ))],
+                    )
+                } else {
+                    let cursor = app.cursors.playlist.min(filtered.len().saturating_sub(1));
+                    (
+                        "Playlists".into(),
+                        filtered
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| {
+                                // DEF-024: narrow layout must show the selected
+                                // playlist with the selection style.
+                                let style = if i == cursor {
+                                    theme.selected_style()
+                                } else {
+                                    Style::default().fg(theme.text)
+                                };
+                                Line::from(Span::styled(p.name.clone(), style))
+                            })
+                            .collect(),
+                    )
+                }
+            }
             _ => {
                 let name = app
                     .playlists
@@ -567,109 +624,12 @@ pub fn render_narrow(f: &mut Frame, area: Rect, app: &mut App) {
                 )
             }
         },
-        View::Youtube => match app.focus_col {
-            0 => {
-                // MOD-4: at narrow widths (<=100 cols) the Tracks column
-                // collapses out of view (judge: "tracks panel empty at
-                // 80x24"). Show a preview of the selected list's tracks below
-                // the list so track titles are visible without pressing `l`
-                // — mirroring the Artists narrow path's inline album preview.
-                let mut lines: Vec<Line> = app
-                    .yt_lists
-                    .iter()
-                    .enumerate()
-                    .map(|(i, l)| {
-                        // RC11-DEF-030: type-distinguishable glyphs. ♫ account,
-                        // ✦ suggested, ◆ generated (Nerd Font / Unicode). In
-                        // ASCII font mode fall back to > / * / +.
-                        let g = match l.kind {
-                            crate::tui::app::YtListKind::Account => {
-                                if is_ascii() {
-                                    ">"
-                                } else {
-                                    "♫"
-                                }
-                            }
-                            crate::tui::app::YtListKind::Suggested => {
-                                if is_ascii() {
-                                    "*"
-                                } else {
-                                    "✦"
-                                }
-                            }
-                            crate::tui::app::YtListKind::Generated => {
-                                if is_ascii() {
-                                    "+"
-                                } else {
-                                    "◆"
-                                }
-                            }
-                        };
-                        // DEF-024: narrow layout must show the selected YT
-                        // list with the selection style.
-                        let style = if i == app.cursors.playlist {
-                            theme.selected_style()
-                        } else {
-                            Style::default().fg(theme.text)
-                        };
-                        Line::from(Span::styled(format!("{g} {}", l.name), style))
-                    })
-                    .collect();
-                let name = app
-                    .yt_lists
-                    .get(app.cursors.playlist)
-                    .map(|l| l.name.clone())
-                    .unwrap_or_default();
-                let ids = app
-                    .yt_lists
-                    .get(app.cursors.playlist)
-                    .map(|l| l.track_ids.clone())
-                    .unwrap_or_default();
-                if !ids.is_empty() {
-                    let dim = Style::default().fg(theme.dim);
-                    lines.push(Line::from(""));
-                    lines.push(Line::from(Span::styled(
-                        format!("Tracks {} {}:", em_dash(), name),
-                        dim,
-                    )));
-                    let rows =
-                        yt_track_rows(app, &ids, pane.width.saturating_sub(2) as usize, &theme);
-                    // Show as many track rows as fit in the remaining pane
-                    // height (minus the list + blank + header already drawn),
-                    // so the preview never pushes the list off-screen. Cap at
-                    // a minimum of 1 so a single track still shows when the
-                    // list is long.
-                    let list_h = lines.len();
-                    let visible_h = pane.height.saturating_sub(2) as usize; // minus borders
-                    let budget = visible_h.saturating_sub(list_h).max(1);
-                    for row in rows.iter().take(budget) {
-                        lines.push(row.clone());
-                    }
-                }
-                ("YouTube".into(), lines)
-            }
-            _ => {
-                let name = app
-                    .yt_lists
-                    .get(app.cursors.playlist)
-                    .map(|l| l.name.clone())
-                    .unwrap_or_default();
-                let ids = app
-                    .yt_lists
-                    .get(app.cursors.playlist)
-                    .map(|l| l.track_ids.clone())
-                    .unwrap_or_default();
-                (
-                    format!("Tracks {} {name} {} YouTube", sep_dot(), left_arrow()),
-                    yt_track_rows(app, &ids, pane.width.saturating_sub(2) as usize, &theme),
-                )
-            }
-        },
+        View::Youtube => unreachable!("YouTube is rendered above"),
         View::Queue => (
             "Queue".into(),
             track_rows(
                 app,
-                &app.transport.manual_queue.clone(),
+                &app.queue_view_ids(),
                 pane.width.saturating_sub(2) as usize,
                 &theme,
             ),
@@ -682,195 +642,12 @@ pub fn render_narrow(f: &mut Frame, area: Rect, app: &mut App) {
     );
 }
 
-/// Render the Y view: col1 = YT lists (`>` account + `*` suggested), col2 = the
-/// focused list's tracks. Below the tracks, a "Suggested / Up Next" pane
-/// lists the other suggested lists so short track lists don't waste space.
-/// When the provider is in an error state and the focused list has no
-/// tracks, col2 renders a compact error card (icon + headline + detail +
-/// "R retry · 1 local" hint) instead of a bare status line (Issue 3).
-#[allow(dead_code)]
-fn render_youtube(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
-    let cw = &app.column_widths;
-    // Split off a 3-row Up-Next pane at the bottom when there are suggested
-    // lists to show; otherwise use the whole area for the 2-col browse.
-    let has_suggestions = app
-        .yt_lists
-        .iter()
-        .any(|l| l.kind == crate::tui::app::YtListKind::Suggested);
-    let split = if has_suggestions && area.height > 8 {
-        Layout::vertical([Constraint::Min(4), Constraint::Length(3)]).split(area)
-    } else {
-        Layout::vertical([Constraint::Min(1)]).split(area)
-    };
-    let browse_area = split[0];
-    let upnext_area = split.get(1).copied();
-
-    let cols = Layout::horizontal([Constraint::Length(cw.col1), Constraint::Min(cw.col2)])
-        .split(browse_area);
-    let dim = Style::default().fg(theme.dim);
-
-    // col1: YT list names (> account, * suggested), narrowed by the filter.
-    // When a filter is active and excludes every list, show a "no matches"
-    // hint instead of a bare empty list.
-    //
-    // Header tag derived from the truthful yt_state (Issue 1: the old
-    // hardcoded "YouTube [ok]" stayed up even when the provider was in
-    // ProviderError / AuthExpired / Failed — the user saw "[ok]" while the
-    // sidecar was throwing AttributeError. Now each state gets its own tag so
-    // the header never lies about health: [ok] only for Ready, [err] for
-    // ProviderError, [reauth] for AuthExpired, [fail] for Failed, [~] for
-    // transient auth/sync, [!] for unconfigured/signed-out, [stale] for
-    // ReadyStale, [throttle] for RateLimited).
-    let tag = yt_header_tag(app.yt_state);
-    let yt_title = format!(
-        "{}{}",
-        filtered_title(&format!("YouTube {tag}"), app, 0),
-        mixed_tag(app)
-    );
-    let col1_block = border(&yt_title, app.focus_col == 0, theme);
-    // DEF-053: truncate YT list names with ellipsis.
-    let yt_col_w = cols[0].width.saturating_sub(2) as usize;
-    let items: Vec<ListItem> = app
-        .yt_lists
-        .iter()
-        .filter(|l| app.filter_matches(&l.name))
-        .map(|l| {
-            // RC11-DEF-030: type-distinguishable glyphs. ♫ account, ✦
-            // suggested, ◆ generated. ASCII fallback: > / * / +.
-            let glyph = match l.kind {
-                crate::tui::app::YtListKind::Account => {
-                    if is_ascii() {
-                        ">"
-                    } else {
-                        "♫"
-                    }
-                }
-                crate::tui::app::YtListKind::Suggested => {
-                    if is_ascii() {
-                        "*"
-                    } else {
-                        "✦"
-                    }
-                }
-                crate::tui::app::YtListKind::Generated => {
-                    if is_ascii() {
-                        "+"
-                    } else {
-                        "◆"
-                    }
-                }
-            };
-            ListItem::new(format!(
-                "{glyph} {}",
-                truncate_ellipsis(&l.name, yt_col_w.saturating_sub(2))
-            ))
-        })
-        .collect();
-    if items.is_empty() && !app.yt_lists.is_empty() && filter_text_on(app, 0).is_some() {
-        let text = filter_text_on(app, 0).unwrap_or("");
-        f.render_widget(
-            dim_centered(format!("no matches for '{text}'"), theme).block(col1_block),
-            cols[0],
-        );
-    } else {
-        let mut state = ListState::default();
-        state.select(Some(
-            app.cursors.playlist.min(items.len().saturating_sub(1)),
-        ));
-        f.render_stateful_widget(
-            List::new(items)
-                .block(col1_block)
-                .highlight_style(theme.selected_style()),
-            cols[0],
-            &mut state,
-        );
-    }
-
-    // col2: tracks of the focused list, or a status line derived from the
-    // truthful `yt_state` machine (M2) — NOT the old `yt_session.is_none()` +
-    // `yt_error` pair that could show "not configured" when the sidecar was
-    // actually up but the probe failed. Each state gets a distinct, actionable
-    // message so the user knows what to do next.
-    let ids = app
-        .yt_lists
-        .get(app.cursors.playlist)
-        .map(|l| l.track_ids.clone())
-        .unwrap_or_default();
-    let body = yt_status_line(app, app.yt_lists.is_empty(), ids.is_empty());
-    if ids.is_empty() {
-        // Error states (ProviderError / AuthExpired / RateLimited / Failed)
-        // with no tracks to show get a compact error card: icon + headline +
-        // detail + "R retry · 1 local" hint (Issue 3: the old render left the
-        // right pane as a single dim status line — the user saw an empty pane
-        // with no indication of what to do next). Other states (loading,
-        // Ready, ReadyStale, Unconfigured, SignedOut) get the single status
-        // line from `yt_status_line`.
-        let lines = if app.yt_state.is_error() {
-            yt_error_lines(app, theme)
-        } else {
-            vec![Line::from(Span::styled(body, dim))]
-        };
-        f.render_widget(
-            Paragraph::new(lines).block(border("Tracks", app.focus_col == 1, theme)),
-            cols[1],
-        );
-    } else {
-        let lines = yt_track_rows(app, &ids, cols[1].width.saturating_sub(2) as usize, theme);
-        // Scroll-to-cursor: Paragraph doesn't scroll like List+ListState, so
-        // without this the cursor moves below the visible area and disappears
-        // when the track list is longer than the pane. Keep the cursor row
-        // visible by scrolling down once it passes the last visible row.
-        let visible_h = cols[1].height.saturating_sub(2) as usize;
-        let cursor = app.cursors.track;
-        let pane_w = cols[1].width.saturating_sub(2) as usize;
-        let header_h = track_header_height(pane_w as u16);
-        let scroll = if cursor + header_h >= visible_h {
-            cursor + header_h - visible_h + 1
-        } else {
-            0
-        };
-        f.render_widget(
-            Paragraph::new(lines)
-                .scroll((scroll as u16, 0))
-                .block(border("Tracks", app.focus_col == 1, theme)),
-            cols[1],
-        );
-    }
-
-    // Up-Next pane: the other suggested lists, one per line as `▶ name →`.
-    if let Some(up) = upnext_area {
-        let sugg: Vec<&crate::tui::app::YtList> = app
-            .yt_lists
-            .iter()
-            .filter(|l| l.kind == crate::tui::app::YtListKind::Suggested)
-            .collect();
-        let arrow = if is_ascii() { "->" } else { "→" };
-        let lines: Vec<Line> = sugg
-            .iter()
-            .map(|l| {
-                Line::from(Span::styled(
-                    format!("{} {} {}", play_glyph(), l.name, arrow),
-                    dim,
-                ))
-            })
-            .collect();
-        f.render_widget(
-            Paragraph::new(lines).block(border("Suggested / Up Next", false, theme)),
-            up,
-        );
-    }
-}
-
 /// The Y-view col2 status line, derived from the truthful `yt_state` machine.
 /// Each state gets a distinct, actionable message. `lists_empty` distinguishes
 /// "no playlists in the account" (RC11-DEF-054: show a distinct empty-account
 /// CTA) from "lists present but none selected" — and `ids_empty` distinguishes
 /// "no list selected" (select a list) from "list selected but empty" (the
 /// fetch returned, just empty). Exposed for unit testing.
-#[allow(dead_code)]
-fn yt_status_line(app: &App, lists_empty: bool, ids_empty: bool) -> String {
-    yt_status_line_impl(app, lists_empty, ids_empty)
-}
 pub fn yt_status_line_pub(app: &App, lists_empty: bool, ids_empty: bool) -> String {
     yt_status_line_impl(app, lists_empty, ids_empty)
 }
@@ -1015,10 +792,6 @@ pub(crate) fn truncate_ellipsis(s: &str, width: usize) -> String {
 /// empty pane with no clear recovery action). Under `NO_COLOR` the alert
 /// color collapses to `Reset`; the icon glyph + text labels distinguish the
 /// error without color.
-#[allow(dead_code)]
-fn yt_error_lines(app: &App, theme: &Theme) -> Vec<Line<'static>> {
-    yt_error_lines_impl(app, theme)
-}
 pub(crate) fn yt_error_lines_pub(app: &App, theme: &Theme) -> Vec<Line<'static>> {
     yt_error_lines_impl(app, theme)
 }
@@ -1110,7 +883,7 @@ fn render_artists(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         let filtered: Vec<&String> = app
             .artists
             .iter()
-            .filter(|a| app.filter_matches(a))
+            .filter(|a| matches_filter_on(app, 0, a))
             .collect();
         if filtered.is_empty() {
             let text = filter_text_on(app, 0).unwrap_or("");
@@ -1251,7 +1024,7 @@ fn render_playlists(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         let items: Vec<ListItem> = app
             .playlists
             .iter()
-            .filter(|p| app.filter_matches(&p.name))
+            .filter(|p| matches_filter_on(app, 0, &p.name))
             .map(|p| ListItem::new(truncate_ellipsis(&p.name, pl_col_w)))
             .collect();
         if items.is_empty() {
@@ -1310,13 +1083,7 @@ fn render_queue(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     // right now) so the user sees what's playing + what's coming up — this
     // is the "now playing tab" the user expects when they Enter a playlist
     // from Home/Explore/Charts.
-    let manual_ids = app.transport.manual_queue.clone();
-    let context_ids = app.transport_context_ids();
-    let ids = if !manual_ids.is_empty() {
-        manual_ids
-    } else {
-        context_ids
-    };
+    let ids = app.queue_view_ids();
     let title = format!("Queue{}", mixed_tag(app));
     let block = border(&title, app.focus_col == 0, theme);
     if ids.is_empty() {

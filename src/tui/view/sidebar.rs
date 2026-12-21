@@ -214,6 +214,47 @@ pub fn is_visible(app: &App, term_width: u16) -> bool {
     app.sidebar_visible && term_width >= 100
 }
 
+/// Map a rendered sidebar row (0-based, relative to the sidebar's content
+/// area top) to the [`SidebarTarget`] it dispatches to. Mirrors the line order
+/// built by [`render_sidebar`]: section header lines and separators return
+/// `None`; entry lines return their target. `PUBLISH` only exists when the
+/// sidebar entries include it (focused playlist in Playlists view).
+pub fn target_at(app: &App, row: u16) -> Option<SidebarTarget> {
+    let entries = sidebar_entries(app);
+    // Section layout: each section emits an optional separator (not for the
+    // first), a header line, then its entries.
+    let section_sizes = [4usize, 4, 3, 1];
+    let mut line: u16 = 0;
+    let mut emitted: usize = 0;
+    for (section_idx, size) in section_sizes.iter().enumerate() {
+        if section_idx == 3 && emitted >= entries.len() {
+            break;
+        }
+        if section_idx > 0 {
+            if line == row {
+                return None;
+            }
+            line += 1;
+        }
+        // Section header.
+        if line == row {
+            return None;
+        }
+        line += 1;
+        for _ in 0..*size {
+            if emitted >= entries.len() {
+                break;
+            }
+            if line == row {
+                return Some(entries[emitted].target);
+            }
+            line += 1;
+            emitted += 1;
+        }
+    }
+    None
+}
+
 /// Render the sidebar into `area`. The caller (`layout::draw`) splits off the
 /// sidebar rect first; this function fills it. Active entry = accent +
 /// BOLD + REVERSED (matches the tab bar style); inactive = dim. Sections are

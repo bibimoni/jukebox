@@ -66,8 +66,8 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     let has_track = app.now_playing.is_some();
     let playing = app.player.is_playing() && has_track;
     let resolving = app.is_resolving();
-    let buffering =
-        app.pending_play.is_some() || (has_track && !app.player.is_playing() && resolving);
+    let buffering = app.pause_started_at.is_none()
+        && (app.pending_play.is_some() || (has_track && !app.player.is_playing() && resolving));
 
     let mut lines: Vec<Line> = Vec::new();
 
@@ -87,8 +87,10 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
 
-    // State glyph.
-    let state_glyph = if resolving || buffering {
+    // State glyph. A user-paused track never shows the resolve spinner.
+    let paused = has_track && !playing && !buffering;
+    let show_spinner = buffering || (resolving && !paused);
+    let state_glyph = if show_spinner {
         let frames: &[&str] = if is_ascii() {
             &["|", "/", "-", "\\"]
         } else {
@@ -191,8 +193,10 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     lines.push(Line::from(""));
 
     // Progress bar.
-    let pos = app.player.position().unwrap_or(0.0);
-    let dur = app.player.duration().unwrap_or(0.0);
+    let pos_opt = app.effective_position();
+    let pos = pos_opt.unwrap_or(0.0);
+    let dur_opt = app.player.duration().filter(|d| *d > 0.0);
+    let dur = dur_opt.unwrap_or(0.0);
     let bar_w = (inner.width as usize).saturating_sub(2).max(1);
     let progress_bar = if dur > 0.0 {
         let filled = ((pos / dur) * bar_w as f64).round() as usize;
@@ -208,8 +212,12 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
     } else {
         0
     };
-    let pos_str = format_time(pos);
-    let dur_str = format_time(dur);
+    let pos_str = pos_opt
+        .map(format_time)
+        .unwrap_or_else(|| "--:--".to_string());
+    let dur_str = dur_opt
+        .map(format_time)
+        .unwrap_or_else(|| "--:--".to_string());
     lines.push(Line::from(Span::styled(progress_bar, accent)));
     lines.push(Line::from(vec![
         Span::styled(format!(" {pos_str} / {dur_str}"), dim),
@@ -256,14 +264,7 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
         ContinueMode::Radio => "radio",
         ContinueMode::YouTube => "youtube",
     };
-    let pref = if matches!(
-        app.source_mode,
-        crate::mode::SourceMode::Youtube | crate::mode::SourceMode::Mixed
-    ) {
-        "youtube"
-    } else {
-        "local"
-    };
+    let pref = app.source_mode.as_str();
     let dot = sep_dot();
     lines.push(Line::from(Span::styled(
         format!("SHUF {shuf} {dot} RPT {rpt} {dot} CONT {cont} {dot} PREF {pref}"),

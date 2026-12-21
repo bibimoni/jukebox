@@ -245,6 +245,12 @@ pub struct LayoutState {
     /// context was local (album/artist/playlist) or a single track.
     #[serde(default)]
     pub last_played_context_key: Option<String>,
+    /// JSON descriptor of the last-played context kind (album/artist/playlist/
+    /// youtube/search/queue) so resume restores the exact context, not just a
+    /// generic Search list. Opaque to this module; encoded by `App`. `None`
+    /// for DBs written before this field existed.
+    #[serde(default)]
+    pub last_played_context_json: Option<String>,
     /// RC11-DEF-014: the last-focused browse cursors (artist/album/track/
     /// playlist), restored on launch so the user returns to the last-played
     /// track instead of track 1. `queue` is not persisted (it's transient).
@@ -332,6 +338,7 @@ impl Default for LayoutState {
             last_played_context_ids: Vec::new(),
             last_played_context_tracks: Vec::new(),
             last_played_context_key: None,
+            last_played_context_json: None,
             last_cursor_artist: 0,
             last_cursor_album: 0,
             last_cursor_track: 0,
@@ -409,6 +416,8 @@ pub struct LayoutSave<'a> {
     pub last_played_context_tracks: &'a [CachedTrackMeta],
     /// YouTube playlist ID for the last-played context (to re-fetch metadata).
     pub last_played_context_key: Option<&'a str>,
+    /// JSON descriptor of the last-played context kind (see LayoutState).
+    pub last_played_context_json: Option<&'a str>,
     /// RC11-DEF-014: the last-focused browse cursors so the next launch
     /// returns to the last-played track.
     pub last_cursor_artist: usize,
@@ -460,6 +469,7 @@ pub fn save_layout_at(path: &Path, input: &LayoutSave) -> Result<()> {
         last_played_context_ids: input.last_played_context_ids.to_vec(),
         last_played_context_tracks: input.last_played_context_tracks.to_vec(),
         last_played_context_key: input.last_played_context_key.map(|s| s.to_string()),
+        last_played_context_json: input.last_played_context_json.map(|s| s.to_string()),
         last_cursor_artist: input.last_cursor_artist,
         last_cursor_album: input.last_cursor_album,
         last_cursor_track: input.last_cursor_track,

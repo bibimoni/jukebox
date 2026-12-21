@@ -11,7 +11,7 @@
 use jukebox::catalog::Catalog;
 use jukebox::player::StubPlayer;
 use jukebox::source::RemoteTrack;
-use jukebox::tui::app::{App, DiscoverItem, Overlay, View, YtList, YtListKind};
+use jukebox::tui::app::{App, DiscoverItem, Overlay, View, YtList, YtListKind, YtTab};
 use jukebox::tui::view::layout::draw;
 use ratatui::{backend::TestBackend, style::Modifier, Terminal};
 use std::io::Write;
@@ -128,6 +128,7 @@ fn mod4_youtube_tracks_visible_at_80x24_when_playlist_selected() {
     let session = spawn_minimal_session();
     let mut app = App::new(cat, Box::new(StubPlayer::default()), None, Some(session));
     app.view = View::Youtube;
+    app.yt_view.tab = YtTab::Library;
     app.yt_state = jukebox::yt::state::YtState::Ready;
     // Cache a YouTube track so its title resolves in yt_track_rows.
     app.yt_session.as_mut().unwrap().track_cache.insert(
@@ -165,6 +166,7 @@ fn mod4_youtube_tracks_preview_visible_when_no_metadata_at_80x24() {
     let (_d, cat) = one_track_cat();
     let mut app = App::new(cat, Box::new(StubPlayer::default()), None, None);
     app.view = View::Youtube;
+    app.yt_view.tab = YtTab::Library;
     app.yt_state = jukebox::yt::state::YtState::Ready;
     app.yt_lists = vec![YtList {
         id: "PL1".into(),
@@ -189,6 +191,7 @@ fn mod4_youtube_list_still_visible_at_80x24_with_track_preview() {
     let (_d, cat) = one_track_cat();
     let mut app = App::new(cat, Box::new(StubPlayer::default()), None, None);
     app.view = View::Youtube;
+    app.yt_view.tab = YtTab::Library;
     app.yt_state = jukebox::yt::state::YtState::Ready;
     app.yt_lists = vec![
         YtList {
@@ -541,6 +544,7 @@ fn def014_last_played_state_round_trip() {
             last_played_context_ids: &[],
             last_played_context_tracks: &[],
             last_played_context_key: None,
+            last_played_context_json: None,
             last_cursor_artist: 1,
             last_cursor_album: 0,
             last_cursor_track: 1,

@@ -7,7 +7,7 @@
 use jukebox::catalog::Catalog;
 use jukebox::player::StubPlayer;
 use jukebox::source::RemoteTrack;
-use jukebox::tui::app::{App, Overlay, Playlist, View, YtList, YtListKind};
+use jukebox::tui::app::{App, Overlay, Playlist, View, YtList, YtListKind, YtTab};
 use jukebox::tui::view::columns;
 use jukebox::tui::view::layout::draw;
 use jukebox::tui::view::overlay;
@@ -280,6 +280,7 @@ fn def024_narrow_youtube_list_selected_item_has_selection_style() {
     let (_d, cat) = two_artist_cat();
     let mut app = App::new(cat, Box::new(StubPlayer::default()), None, None);
     app.view = View::Youtube;
+    app.yt_view.tab = YtTab::Library;
     app.yt_lists = vec![
         YtList {
             id: "PL1".into(),

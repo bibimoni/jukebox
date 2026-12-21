@@ -159,8 +159,9 @@ pub fn geometry_big(area: Rect) -> BigPlayerBarGeometry {
     let previous = Rect::new(x0, transport_y, 2, 1);
     let play_pause = Rect::new(x0 + 3, transport_y, 2, 1);
     let next = Rect::new(x0 + 6, transport_y, 2, 1);
-    // Row 5: progress bar.
-    let progress = Rect::new(area.x + 1, y + 4, area.width.saturating_sub(2), 1);
+    // Row 5: progress bar — rendered in `rows[3]` of the meta area, which
+    // starts 10 cols inside the bordered inner area (x + 1 border + 10).
+    let progress = Rect::new(area.x + 11, y + 4, area.width.saturating_sub(12), 1);
     // Row 7 (right side): volume meter.
     let vol_w = 12u16;
     let volume = Rect::new(
@@ -169,14 +170,14 @@ pub fn geometry_big(area: Rect) -> BigPlayerBarGeometry {
         vol_w,
         1,
     );
-    // Row 9: flags line — each flag gets a hit rect. Approximate widths.
-    let flags_y = y + 8;
-    let flag_w = 14u16;
-    let flags_x = area.x + 1;
-    let shuffle = Rect::new(flags_x, flags_y, flag_w, 1);
-    let repeat = Rect::new(flags_x + flag_w, flags_y, flag_w, 1);
-    let continue_mode = Rect::new(flags_x + flag_w * 2, flags_y, flag_w, 1);
-    let mode = Rect::new(flags_x + flag_w * 3, flags_y, flag_w, 1);
+    // Row 9 (0-indexed row 5 of the meta area): flags line, rendered into
+    // these fixed-width segments so the hit rects match the visible text.
+    let flags_y = y + 6;
+    let flags_x = area.x + 11;
+    let shuffle = Rect::new(flags_x, flags_y, 14, 1);
+    let repeat = Rect::new(flags_x + 14, flags_y, 10, 1);
+    let continue_mode = Rect::new(flags_x + 24, flags_y, 15, 1);
+    let mode = Rect::new(flags_x + 39, flags_y, 24, 1);
     BigPlayerBarGeometry {
         previous,
         play_pause,
@@ -199,12 +200,17 @@ fn progress(app: &App) -> (u16, String) {
         return (0, "--:-- / --:--".to_string());
     }
     let dur = app.player.duration();
-    let pos = app.player.position().or_else(|| app.estimated_position());
+    let pos = app.effective_position();
     match (pos, dur) {
         (Some(p), Some(d)) if d > 0.0 => {
             let pct = ((p / d) * 100.0).clamp(0.0, 100.0) as u16;
             (pct, format!("{} / {}", fmt_time(p), fmt_time(d)))
         }
+        // Position known but duration unknown (afplay): show moving elapsed
+        // time with an unknown total instead of `--:-- / --:--`.
+        (Some(p), _) => (0, format!("{} / --:--", fmt_time(p))),
+        // Duration known but position unknown yet: show the total, no fill.
+        (None, Some(d)) if d > 0.0 => (0, format!("--:-- / {}", fmt_time(d))),
         _ => (0, "--:-- / --:--".to_string()),
     }
 }
@@ -276,68 +282,6 @@ fn render_progress_bar(f: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(line).block(Block::default().borders(Borders::NONE)),
         area,
     );
-}
-
-/// `SHUF · RPT · CONT · PREF` flags line for row 9. Mirrors
-/// `player_bar::build_flags_line` but local so mini mode stays untouched.
-/// RC18-D4: appends `· SRC {actual}` when the now-playing track's source
-/// differs from `source_mode` (e.g. a YouTube track plays while PREF=local)
-/// so the flags line never contradicts the actual playing source — mirrors
-/// the mini bar's DEF-013 fix.
-/// RC19-D4: the user-preference label was renamed `MODE` → `PREF` so it
-/// reads as the user's preference (Local / YouTube / Mixed) rather than
-/// the actual playing source. `SRC` (appended when the playing source
-/// differs) is the actual source — `PREF local · SRC youtube` is no
-/// longer contradictory.
-fn build_flags_line(app: &App) -> Line<'static> {
-    let theme = Theme::default();
-    let dim = Style::default().fg(theme.dim);
-    let sd = sep_dot();
-    let shuf = match app.transport.shuffle {
-        ShuffleMode::Off => "off",
-        ShuffleMode::Smart => "smart",
-        ShuffleMode::Random => "random",
-    };
-    let rpt = match app.transport.repeat {
-        RepeatMode::Off => "off",
-        RepeatMode::All => "all",
-        RepeatMode::One => "one",
-    };
-    let cont = match app.transport.continue_mode {
-        ContinueMode::Off => "off",
-        ContinueMode::NextAlbum => "next",
-        ContinueMode::Radio => "radio",
-        ContinueMode::YouTube => "youtube",
-    };
-    let mode = app.source_mode.as_str();
-    let mut spans: Vec<Span<'static>> = vec![
-        Span::styled(format!("SHUF {shuf}"), dim),
-        Span::raw(format!(" {sd} ")),
-        Span::styled(format!("RPT {rpt}"), dim),
-        Span::raw(format!(" {sd} ")),
-        Span::styled(format!("CONT {cont}"), dim),
-        Span::raw(format!(" {sd} ")),
-        Span::styled(format!("PREF {mode}"), dim),
-    ];
-    // RC18-D4: SRC badge when the playing source differs from the mode.
-    if let Some(np) = &app.now_playing {
-        let playing_src = if np.is_remote() { "youtube" } else { "local" };
-        if playing_src != mode {
-            let color = if crate::tui::view::theme::no_color() {
-                Color::Reset
-            } else if np.is_remote() {
-                Color::Yellow
-            } else {
-                Color::Green
-            };
-            spans.push(Span::raw(format!(" {sd} ")));
-            spans.push(Span::styled(
-                format!("SRC {playing_src}"),
-                Style::default().fg(color),
-            ));
-        }
-    }
-    Line::from(spans)
 }
 
 /// The first non-empty line of the now-playing track's lyrics, for the
@@ -610,8 +554,69 @@ pub fn render_big(f: &mut Frame, area: Rect, app: &App) {
     }
 
     // Row 8: blank
-    // Row 9: SHUF · RPT · CONT · PREF flags
-    f.render_widget(Paragraph::new(build_flags_line(app)), rows[5]);
+    // Row 9: SHUF · RPT · CONT · PREF flags, each rendered into its own
+    // geometry rect so the mouse hitboxes line up with the visible text.
+    {
+        let geo = geometry_big(area);
+        let sd = sep_dot();
+        let shuf = match app.transport.shuffle {
+            ShuffleMode::Off => "off",
+            ShuffleMode::Smart => "smart",
+            ShuffleMode::Random => "random",
+        };
+        let rpt = match app.transport.repeat {
+            RepeatMode::Off => "off",
+            RepeatMode::All => "all",
+            RepeatMode::One => "one",
+        };
+        let cont = match app.transport.continue_mode {
+            ContinueMode::Off => "off",
+            ContinueMode::NextAlbum => "next",
+            ContinueMode::Radio => "radio",
+            ContinueMode::YouTube => "youtube",
+        };
+        let mode = app.source_mode.as_str();
+        let flag_style = Style::default().fg(theme.dim);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("SHUF {shuf} {sd} "),
+                flag_style,
+            ))),
+            geo.shuffle,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("RPT {rpt} {sd} "),
+                flag_style,
+            ))),
+            geo.repeat,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!("CONT {cont} {sd} "),
+                flag_style,
+            ))),
+            geo.continue_mode,
+        );
+        let mut mode_spans = vec![Span::styled(format!("PREF {mode}"), flag_style)];
+        if let Some(np) = &app.now_playing {
+            let playing_src = if np.is_remote() { "youtube" } else { "local" };
+            if playing_src != mode {
+                let color = if nc {
+                    Color::Reset
+                } else if np.is_remote() {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                };
+                mode_spans.push(Span::styled(
+                    format!(" {sd} SRC {playing_src}"),
+                    Style::default().fg(color),
+                ));
+            }
+        }
+        f.render_widget(Paragraph::new(Line::from(mode_spans)), geo.mode);
+    }
 
     // Row 10: Next: {title} + ♫ Lyrics: {first line}
     {

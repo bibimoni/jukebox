@@ -447,12 +447,13 @@ fn f2_failed_play_clears_now_playing() {
         "t1 should be playing after first load"
     );
 
-    // Play t2 (2nd load fails) → old track was stopped by the backend;
-    // now_playing must be cleared (not stale t1).
+    // Play t2 (2nd load fails) → skip the failed track and play the next
+    // playable candidate (t3) instead of leaving stale t1 or stopping dead.
     app.play_in_context_ids(vec!["t1".into(), "t2".into(), "t3".into()], "t2");
-    assert!(
-        app.now_playing.is_none(),
-        "F2: now_playing must be None when the new track's load fails (old track was stopped)"
+    assert_eq!(
+        app.now_playing.as_ref().map(|s| s.id()),
+        Some("t3"),
+        "F2: a failed load must be dead-skipped and play the next playable track"
     );
     assert!(
         app.yt_error.is_some(),
@@ -463,12 +464,11 @@ fn f2_failed_play_clears_now_playing() {
         "F2: the failed track must be marked dead"
     );
 
-    // A subsequent next() dead-skips t2 and advances to t3 (3rd load succeeds).
+    // At the end of the 3-track context with continue off, next() stops cleanly.
     app.next();
-    assert_eq!(
-        app.now_playing.as_ref().map(|s| s.id()),
-        Some("t3"),
-        "F2: next() after a failed load must dead-skip and advance to a playable track"
+    assert!(
+        app.now_playing.is_none(),
+        "F2: next() at the end of the context stops cleanly"
     );
 }
 
