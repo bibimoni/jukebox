@@ -9,7 +9,7 @@ use jukebox::player::StubPlayer;
 use jukebox::tui::app::{App, Overlay, View};
 use jukebox::tui::input::handle_key;
 use jukebox::tui::pane::model::{ModuleId, PaneId, Side};
-use jukebox::tui::window::{FIRST_CUSTOM_SLOT, MAX_WINDOWS};
+use jukebox::tui::window::FIRST_CUSTOM_SLOT;
 
 fn cat() -> (tempfile::TempDir, Catalog) {
     let d = tempfile::tempdir().unwrap();
@@ -77,17 +77,11 @@ fn manager_down(app: &mut App, n: usize) {
 fn initial_state_has_four_builtins_and_active_slot_zero() {
     let app = build_app();
     assert_eq!(app.windows.active_slot, 0);
-    for i in 0..4 {
-        assert!(
-            app.windows.slots[i].is_some(),
-            "builtin slot {i} should be occupied"
-        );
+    for (i, slot) in app.windows.slots.iter().enumerate().take(4) {
+        assert!(slot.is_some(), "builtin slot {i} should be occupied");
     }
-    for i in 4..MAX_WINDOWS {
-        assert!(
-            app.windows.slots[i].is_none(),
-            "custom slot {i} should be empty"
-        );
+    for (i, slot) in app.windows.slots.iter().enumerate().skip(4) {
+        assert!(slot.is_none(), "custom slot {i} should be empty");
     }
     assert_eq!(app.windows.slots[0].as_ref().unwrap().label, "Artists");
     assert_eq!(app.windows.slots[1].as_ref().unwrap().label, "Playlists");
@@ -757,8 +751,8 @@ fn custom_window_is_not_builtin() {
 #[test]
 fn builtin_flags_disable_rename_delete_move() {
     let app = build_app();
-    for slot in 0..FIRST_CUSTOM_SLOT {
-        let w = app.windows.slots[slot].as_ref().unwrap();
+    for (slot, window) in app.windows.slots.iter().enumerate().take(FIRST_CUSTOM_SLOT) {
+        let w = window.as_ref().unwrap();
         assert!(w.is_builtin);
         assert!(!w.flags.can_rename, "slot {slot} can_rename");
         assert!(!w.flags.can_delete, "slot {slot} can_delete");

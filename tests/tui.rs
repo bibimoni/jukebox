@@ -125,6 +125,48 @@ impl Player for EndAfterN {
 }
 
 #[test]
+fn failed_tracks_are_skipped_but_playback_stops_after_three_in_a_row() {
+    let d = tempfile::tempdir().unwrap();
+    let ids: Vec<String> = (1..=8).map(|i| format!("t{i}")).collect();
+    let tracks: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let path = d.path().join(format!("{id}.flac"));
+            std::fs::write(&path, b"x").unwrap();
+            serde_json::json!({
+                "id": id, "artists": ["A"], "primary_artist": "A", "title": id,
+                "source_path": path, "symlinked_into_artists": []
+            })
+        })
+        .collect();
+    let cat = serde_json::from_value(serde_json::json!({
+        "version": 1, "built_at": "x", "source_root": d.path(), "tracks": tracks
+    }))
+    .unwrap();
+    let player = Box::new(jukebox::player::StubPlayer::default());
+    let mut app = App::new(cat, player, None, None);
+    let playing = |app: &App| app.now_playing.as_ref().map(|s| s.id().to_string());
+    app.play_in_context_ids(ids, "t1");
+
+    app.on_track_failed("loading failed");
+    assert_eq!(playing(&app).as_deref(), Some("t2"));
+    assert_eq!(
+        app.yt_error.as_deref(),
+        Some("can't play t1: loading failed")
+    );
+    // A track that finishes resets the count.
+    app.on_track_ended();
+    assert_eq!(playing(&app).as_deref(), Some("t3"));
+
+    app.on_track_failed("x");
+    app.on_track_failed("x");
+    assert_eq!(playing(&app).as_deref(), Some("t5"));
+    app.on_track_failed("x");
+    assert_eq!(playing(&app), None);
+    assert!(app.yt_error.unwrap().contains("stopped after 3"));
+}
+
+#[test]
 fn on_track_ended_auto_advances() {
     let (_d, cat) = two_artist_catalog();
     let player: Box<dyn Player> = Box::new(EndAfterN {

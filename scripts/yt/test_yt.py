@@ -5,6 +5,7 @@ Run with: python3 scripts/yt/test_yt.py
 No test runner required (uses unittest from the stdlib).
 """
 import io
+import itertools
 import json
 import os
 import sys
@@ -293,6 +294,49 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(resolved["title"], "flos / 猫又おかゆ (Cover)")
         self.assertEqual(resolved["codec"], "AAC")
         self.assertEqual(resolved["url"], "https://example.invalid/audio-video.mp4")
+
+
+class WaitUntilPlayableTests(unittest.TestCase):
+    def _run(self, responses, available_in):
+        """Run with a fake clock; returns (requests made, seconds waited)."""
+        clock = [1000.0]
+        with mock.patch("yt.time.time", lambda: clock[0]), \
+                mock.patch("yt.time.sleep", lambda s: clock.__setitem__(0, clock[0] + s)), \
+                mock.patch("urllib.request.urlopen", side_effect=responses) as opened:
+            yt._wait_until_playable(
+                "https://example.invalid/a",
+                None if available_in is None else clock[0] + available_in,
+            )
+        return opened.call_count, clock[0] - 1000.0
+
+    def test_returns_as_soon_as_the_url_is_accepted(self):
+        calls, waited = self._run([OSError("403"), OSError("403"), mock.MagicMock()], 6)
+        self.assertEqual(calls, 3)
+        self.assertLess(waited, 2)
+
+    def test_gives_up_at_the_time_yt_dlp_reported(self):
+        _, waited = self._run(itertools.repeat(OSError("403")), 6)
+        self.assertAlmostEqual(waited, 6, delta=0.5)
+
+    def test_does_not_wait_when_the_url_is_already_available(self):
+        self.assertEqual(self._run([], None), (0, 0.0))
+        self.assertEqual(self._run([], -1), (0, 0.0))
+
+    def test_resolve_waits_for_the_url_it_returns(self):
+        class FakeYDL:
+            def __init__(self, opts): pass
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def extract_info(self, url, download=False):
+                return {"title": "t", "formats": [{
+                    "url": "https://example.invalid/a", "vcodec": "none",
+                    "acodec": "mp4a.40.2", "abr": 129, "ext": "m4a", "available_at": 123,
+                }]}
+        with mock.patch.dict(sys.modules, {"yt_dlp": mock.MagicMock(YoutubeDL=FakeYDL)}), \
+                mock.patch.dict(os.environ, {"JUKEBOX_YT_BROWSER": "", "JUKEBOX_YT_COOKIES": ""}), \
+                mock.patch("yt._wait_until_playable") as wait:
+            handle("resolve_url", {"video_id": "v"}, None)
+        wait.assert_called_once_with("https://example.invalid/a", 123)
 
 
 class MainLoopTests(unittest.TestCase):

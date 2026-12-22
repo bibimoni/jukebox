@@ -48,6 +48,12 @@ pub trait Player {
     fn track_ended(&mut self) -> bool {
         false
     }
+    /// Why the current track stopped, if it failed rather than finished (bad
+    /// file, refused stream). Reported once. Poll after `track_ended`, which
+    /// reads the backend's events.
+    fn take_error(&mut self) -> Option<String> {
+        None
+    }
 }
 
 // ---------- Stub (tests / dry-run) ----------
@@ -99,6 +105,12 @@ impl Player for StubPlayer {
 pub struct AfplayPlayer {
     child: Option<RefCell<Child>>,
     paused: bool,
+    /// afplay reports neither position nor duration: time the position here
+    /// (`played` up to the last pause, plus the time since `resumed_at`).
+    played: Duration,
+    resumed_at: Option<Instant>,
+    duration: Option<f64>,
+    error: Option<String>,
 }
 impl AfplayPlayer {
     pub fn new() -> Self {
@@ -116,6 +128,22 @@ impl AfplayPlayer {
             let _ = child.wait(); // reap to avoid a zombie
         }
         self.paused = false;
+        self.played = Duration::ZERO;
+        self.resumed_at = None;
+        self.duration = None;
+        self.error = None;
+    }
+
+    /// Track length in seconds from `afinfo`, which ships with macOS like afplay.
+    fn probe_duration(path: &Path) -> Option<f64> {
+        let out = Command::new("afinfo").arg(path).output().ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("estimated duration:"))?
+            .trim()
+            .trim_end_matches(" sec")
+            .parse()
+            .ok()
     }
 
     /// Send a Unix signal to the afplay process. Used for SIGSTOP/SIGCONT
@@ -141,6 +169,12 @@ impl Player for AfplayPlayer {
         // replacing `self.child` drops the old `Child` handle but leaves the
         // afplay process running — overlapping playback on rapid enters.
         self.kill_current();
+        if path.to_string_lossy().starts_with("http") {
+            return Err(anyhow!(
+                "YouTube needs mpv, which isn't running (check `mpv --version`, then restart jukebox)"
+            ));
+        }
+        self.duration = Self::probe_duration(path);
         let child = Command::new("afplay")
             .arg(path)
             .stdin(Stdio::null())
@@ -149,6 +183,7 @@ impl Player for AfplayPlayer {
             .spawn()?;
         self.child = Some(RefCell::new(child));
         self.paused = false;
+        self.resumed_at = Some(Instant::now());
         Ok(())
     }
     fn play_pause(&mut self) -> Result<()> {
@@ -162,9 +197,13 @@ impl Player for AfplayPlayer {
                 if self.paused {
                     self.signal_child(libc::SIGCONT);
                     self.paused = false;
+                    self.resumed_at = Some(Instant::now());
                 } else {
                     self.signal_child(libc::SIGSTOP);
                     self.paused = true;
+                    if let Some(t) = self.resumed_at.take() {
+                        self.played += t.elapsed();
+                    }
                 }
             }
         }
@@ -182,10 +221,12 @@ impl Player for AfplayPlayer {
         Ok(())
     }
     fn position(&self) -> Option<f64> {
-        None
+        self.child.as_ref()?;
+        let running = self.resumed_at.map_or(Duration::ZERO, |t| t.elapsed());
+        Some((self.played + running).as_secs_f64())
     }
     fn duration(&self) -> Option<f64> {
-        None
+        self.duration
     }
     fn is_playing(&self) -> bool {
         // RC11-DEF-003: a SIGSTOP-paused afplay child is still "running" from
@@ -202,16 +243,21 @@ impl Player for AfplayPlayer {
         // afplay exits when the track finishes. If the child is present and
         // has exited on its own, reap it and report ended. `stop()` takes the
         // child out (None), so a manual stop won't fire this.
-        if let Some(c) = self.child.as_ref() {
-            if c.borrow_mut().try_wait().ok().flatten().is_some() {
-                if let Some(c) = self.child.take() {
-                    let _ = c.into_inner().wait();
-                }
-                self.paused = false;
-                return true;
-            }
+        let exited = self
+            .child
+            .as_ref()
+            .and_then(|c| c.borrow_mut().try_wait().ok().flatten());
+        let Some(status) = exited else {
+            return false;
+        };
+        self.kill_current(); // already exited: just clears the state
+        if !status.success() {
+            self.error = Some("afplay can't play this file".into());
         }
-        false
+        status.success()
+    }
+    fn take_error(&mut self) -> Option<String> {
+        self.error.take()
     }
 }
 impl Drop for AfplayPlayer {
@@ -250,6 +296,8 @@ pub struct MpvPlayer {
     /// dying mpv doesn't cause a rapid respawn loop through the whole catalog.
     respawn_attempts: u32,
     last_respawn: Option<Instant>,
+    /// Set by an `end-file` event with reason "error", until `take_error`.
+    error: Option<String>,
 }
 /// RB-5: Max auto-respawn attempts before giving up (surfacing the error so
 /// the dead-track loop in `next()` skips the track instead of retrying mpv
@@ -276,6 +324,7 @@ impl MpvPlayer {
             loaded: false,
             respawn_attempts: 0,
             last_respawn: None,
+            error: None,
         };
         player.subscribe_properties();
         Ok(player)
@@ -438,6 +487,7 @@ impl Player for MpvPlayer {
         // new track's.
         self.position = None;
         self.duration = None;
+        self.error = None;
         // RC11-DEF-003: a fresh load starts playing (mpv `loadfile` un-pauses
         // by default), so clear the mirrored pause flag so `is_playing()`
         // reports `[PLAYING]` until a property-change event says otherwise.
@@ -598,6 +648,18 @@ impl Player for MpvPlayer {
                             {
                                 ended = true;
                             }
+                            // The file or stream couldn't be played.
+                            "end-file"
+                                if v.get("reason").and_then(|r| r.as_str()) == Some("error") =>
+                            {
+                                self.loaded = false;
+                                self.error = Some(
+                                    v.get("file_error")
+                                        .and_then(|e| e.as_str())
+                                        .unwrap_or("unknown error")
+                                        .to_string(),
+                                );
+                            }
                             _ => {}
                         }
                     }
@@ -611,6 +673,9 @@ impl Player for MpvPlayer {
         }
         ended
     }
+    fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
 }
 impl Drop for MpvPlayer {
     fn drop(&mut self) {
@@ -621,13 +686,20 @@ impl Drop for MpvPlayer {
     }
 }
 
-pub fn launch(kind: PlayerKind, socket: &Path) -> Box<dyn Player> {
+/// Start the configured player. The second value is a warning for the user when
+/// mpv couldn't start and afplay took over.
+pub fn launch(kind: PlayerKind, socket: &Path) -> (Box<dyn Player>, Option<String>) {
     match kind {
         PlayerKind::Mpv => match MpvPlayer::spawn(socket) {
-            Ok(p) => Box::new(p),
-            Err(_) => Box::new(AfplayPlayer::new()),
+            Ok(p) => (Box::new(p), None),
+            Err(_) => (
+                Box::new(AfplayPlayer::new()),
+                Some(
+                    "mpv couldn't start (check `mpv --version`): no YouTube, seek or volume".into(),
+                ),
+            ),
         },
-        PlayerKind::Afplay => Box::new(AfplayPlayer::new()),
+        PlayerKind::Afplay => (Box::new(AfplayPlayer::new()), None),
     }
 }
 
@@ -663,6 +735,86 @@ mod tests {
         p.kill_current();
     }
 
+    /// An `AfplayPlayer` whose child is `cmd` instead of afplay.
+    fn afplay_running(cmd: &str, arg: &str) -> AfplayPlayer {
+        let mut p = AfplayPlayer::new();
+        p.child = Some(RefCell::new(Command::new(cmd).arg(arg).spawn().unwrap()));
+        p.resumed_at = Some(Instant::now());
+        p
+    }
+
+    /// `track_ended` once the child has exited (up to 5s).
+    fn ended_after_exit(p: &mut AfplayPlayer) -> bool {
+        for _ in 0..500 {
+            let ended = p.track_ended();
+            if ended || p.child.is_none() {
+                return ended;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("child never exited");
+    }
+
+    #[test]
+    fn afplay_position_advances_and_freezes_while_paused() {
+        let mut p = afplay_running("sleep", "30");
+        p.resumed_at = Instant::now().checked_sub(Duration::from_secs(5));
+        let playing = p.position().unwrap();
+        assert!((5.0..6.0).contains(&playing), "got {playing}");
+        p.play_pause().unwrap();
+        let paused = p.position().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(p.position().unwrap(), paused);
+        p.play_pause().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(p.position().unwrap() > paused);
+        p.stop().unwrap();
+        assert_eq!(p.position(), None);
+    }
+
+    #[test]
+    fn afplay_failure_is_an_error_not_a_finished_track() {
+        let mut p = afplay_running("true", "x");
+        assert!(ended_after_exit(&mut p));
+        assert_eq!(p.take_error(), None);
+
+        let mut p = afplay_running("false", "x");
+        assert!(!ended_after_exit(&mut p));
+        assert!(p.take_error().is_some());
+        assert_eq!(p.take_error(), None, "reported once");
+
+        let err = p.load(Path::new("https://example.invalid/a")).unwrap_err();
+        assert!(err.to_string().contains("mpv"), "{err}");
+    }
+
+    #[test]
+    fn mpv_end_file_error_is_reported_and_is_not_an_end() {
+        use std::io::Write;
+        let (ours, mut mpv) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let mut p = MpvPlayer {
+            child: RefCell::new(Command::new("sleep").arg("30").spawn().unwrap()),
+            sock: std::path::PathBuf::from("/tmp/jk-test-mpv-sock-dummy"),
+            conn: Some(ours),
+            line_buf: String::new(),
+            position: None,
+            duration: None,
+            paused: false,
+            loaded: true,
+            respawn_attempts: 0,
+            last_respawn: None,
+            error: None,
+        };
+        writeln!(
+            mpv,
+            r#"{{"event":"end-file","reason":"error","playlist_entry_id":1,"file_error":"loading failed"}}"#
+        )
+        .unwrap();
+        assert!(!p.track_ended());
+        assert_eq!(p.take_error().as_deref(), Some("loading failed"));
+        assert_eq!(p.take_error(), None, "reported once");
+    }
+
     /// RC11-DEF-003: `MpvPlayer::is_playing()` must consult `self.paused`.
     /// The mpv child stays alive while paused (`--idle`), so `try_wait()`
     /// alone reports `true` when paused. With the fix, a paused mpv reports
@@ -683,6 +835,7 @@ mod tests {
             loaded: false,
             respawn_attempts: 0,
             last_respawn: None,
+            error: None,
         };
         assert!(p.is_playing(), "mpv child running + not paused: playing");
         p.paused = true;
@@ -715,6 +868,7 @@ mod tests {
             loaded: false,
             respawn_attempts: 0,
             last_respawn: None,
+            error: None,
         };
         assert!(!p.child_dead(), "running child: not dead");
         // Kill + reap → child_dead must return true.
@@ -745,6 +899,7 @@ mod tests {
             loaded: true,
             respawn_attempts: 0,
             last_respawn: None,
+            error: None,
         };
         // Kill the child (simulates mpv exit) — no conn → dead-child path.
         {
