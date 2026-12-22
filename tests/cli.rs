@@ -91,6 +91,7 @@ fn expand_tilde_resolves_home() {
 
 #[test]
 fn first_run_default_is_home_lossless_not_music_lossless() {
+    let _guard = ENV_LOCK.lock().unwrap();
     // The first-run prompt default should be ~/<DEFAULT_SOURCE_DIR_NAME>,
     // NOT ~/Music/<DEFAULT_SOURCE_DIR_NAME>. No hardcoded "Music" parent.
     let tmp = tempdir().unwrap();
