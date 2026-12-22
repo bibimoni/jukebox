@@ -348,6 +348,20 @@ def _is_transient(e):
     ))
 
 
+def _wait_until_playable(url, available_at):
+    """YouTube answers 403 on some new stream URLs for a few seconds. Wait until
+    it accepts `url`, at most until `available_at`, yt-dlp's estimate (epoch
+    seconds or None), which is usually a few seconds too long."""
+    import urllib.request
+    req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+    while time.time() < (available_at or 0):
+        try:
+            with urllib.request.urlopen(req, timeout=5):
+                return
+        except OSError:
+            time.sleep(0.3)
+
+
 def _extract_with_retry(ydl_opts, url, attempts=2):
     """Run yt-dlp extract_info, retrying transient network errors (SSL EOF,
     timeout, connection reset) with a short linear backoff. YouTube / the
@@ -770,8 +784,10 @@ def handle(cmd, arg, ytm):
             # channel name (fallback when `artist` tag is missing).
             track_title = info.get("title") or ""
             track_artist = info.get("artist") or info.get("uploader") or ""
+            url = best.get("url") or info.get("url", "")
+            _wait_until_playable(url, best.get("available_at"))
             return {"resolve": {
-                "url": best.get("url") or info.get("url", ""),
+                "url": url,
                 "expires_at": None,
                 "codec": codec,
                 "abr": abr,
