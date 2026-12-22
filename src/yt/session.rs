@@ -50,6 +50,8 @@ pub enum ErrorScope {
     /// every launch — even though the user can still browse/play everything
     /// else.
     Watch,
+    /// A lyrics failure for one track. Like Resolve, the provider is healthy.
+    Lyrics,
     Other,
 }
 
@@ -1156,7 +1158,7 @@ impl Session {
                 if self.lyrics_inflight.as_deref() == Some(vid.as_str()) {
                     self.lyrics_inflight = None;
                 }
-                self.set_error(ErrorScope::Other, e.clone());
+                self.set_error(ErrorScope::Lyrics, e.clone());
             }
             (Response::Error(e), Pending::Discover) => {
                 // Free the discover inflight guard so a later `S` press can

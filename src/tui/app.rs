@@ -3761,6 +3761,7 @@ impl App {
                             crate::yt::session::ErrorScope::Search(_)
                                 | crate::yt::session::ErrorScope::Resolve
                                 | crate::yt::session::ErrorScope::Watch
+                                | crate::yt::session::ErrorScope::Lyrics
                         )
                     });
                     if !is_scoped_only {
@@ -4137,7 +4138,8 @@ impl App {
                     match self.player.load_at(&p, pos) {
                         Ok(()) => {
                             self.playing_premium = true;
-                            self.yt_status = Some("upgraded to AAC 256k · YT Premium".into());
+                            self.yt_status =
+                                Some(format!("upgraded to {} {}k · YT Premium", u.codec, u.abr));
                         }
                         Err(e) => {
                             self.yt_error = Some(format!("premium upgrade failed: {e}"));

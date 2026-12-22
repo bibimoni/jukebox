@@ -753,14 +753,20 @@ def handle(cmd, arg, ytm):
             if not audio:
                 raise RuntimeError("no playable audio formats available for this video")
             # Prefer AAC (mp4a) for best mpv compatibility, then opus, then anything;
-            # within a codec prefer higher abr (fall back to tbr / a heuristic).
+            # within a codec prefer higher abr. Video formats have no abr: take
+            # the smallest one whose audio isn't low-bitrate HE-AAC (mp4a.40.5).
+            def _abr(f):
+                # `tbr` counts video too, so it is the audio bitrate only for
+                # audio-only formats. 0 = unknown.
+                audio_only = f.get("vcodec") in (None, "none")
+                return int(f.get("abr") or (audio_only and f.get("tbr")) or 0)
+
             def _rank(f):
                 codec = (f.get("acodec") or "").lower()
                 codec_pref = 2 if codec.startswith("mp4a") or codec.startswith("aac") else (1 if codec.startswith("opus") else 0)
-                br = f.get("abr") or f.get("tbr") or 0
-                return (codec_pref, br)
+                return (codec_pref, _abr(f), codec != "mp4a.40.5", -(f.get("tbr") or 0))
             best = max(audio, key=_rank) if audio else info
-            abr = int(best.get("abr") or best.get("tbr") or 0)
+            abr = _abr(best)
             # acodec is like "mp4a.40.5" (AAC), "opus", "vorbis". Map to a friendly
             # codec name; fall back to the raw acodec.
             acodec = (best.get("acodec") or "").lower()
@@ -809,8 +815,9 @@ def handle(cmd, arg, ytm):
         # Two-step ytmusicapi flow (research: ytmusicapi-research.md §1):
         #   1. get_watch_playlist(videoId, radio=False) → lyrics browseId
         #      (a string starting with "MPLYt…", NOT the videoId directly).
-        #   2. get_lyrics(browseId, timestamps=True) → timed lyrics if
-        #      available, else plain text. Timestamps come back in
+        #   2. get_lyrics(browseId, timestamps=True) as a guest → timed lyrics
+        #      if available, else plain text. YouTube answers HTTP 400 to this
+        #      request when it is signed in. Timestamps come back in
         #      MILLISECONDS; convert to SECONDS here so the Rust side compares
         #      directly against player.position() (seconds).
         # Returns a not-found payload (empty lines, synced=False) when the
@@ -830,9 +837,14 @@ def handle(cmd, arg, ytm):
         if not browse_id:
             return {"lyrics": {"lines": [], "synced": False}}
         try:
-            result = ytm.get_lyrics(browse_id, timestamps=True)
-        except Exception as e:  # noqa: BLE001
-            raise RuntimeError(f"lyrics fetch failed: {e}")
+            from ytmusicapi import YTMusic
+            result = YTMusic().get_lyrics(browse_id, timestamps=True)
+        except Exception:  # noqa: BLE001
+            # ytmusicapi also raises here for songs without timestamps.
+            try:
+                result = ytm.get_lyrics(browse_id)
+            except Exception as e:  # noqa: BLE001
+                raise RuntimeError(f"lyrics fetch failed: {e}")
         if result is None:
             return {"lyrics": {"lines": [], "synced": False}}
         if result.get("hasTimestamps"):

@@ -64,7 +64,7 @@ pub struct RemoteTrack {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StreamFormat {
     pub codec: String,
-    /// Audio bitrate in kbps.
+    /// Audio bitrate in kbps. 0 = unknown.
     pub abr: u32,
     /// Sample rate in Hz (e.g. 48000, 44100).
     pub sample_rate: u32,
@@ -76,12 +76,32 @@ pub struct StreamFormat {
 impl StreamFormat {
     /// Short label for the player bar: "Opus 160k · YT" or "AAC 256k · YT Premium".
     pub fn yt_label(&self) -> String {
-        let bitrate = format!("{}k", self.abr);
+        let bitrate = match self.abr {
+            0 => String::new(),
+            abr => format!(" {abr}k"),
+        };
         let tier = if self.premium {
             " · YT Premium"
         } else {
             " · YT"
         };
-        format!("{} {}{}", self.codec, bitrate, tier)
+        format!("{}{}{}", self.codec, bitrate, tier)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StreamFormat;
+
+    #[test]
+    fn yt_label_omits_an_unknown_bitrate() {
+        let mut f = StreamFormat {
+            codec: "AAC".into(),
+            ..Default::default()
+        };
+        assert_eq!(f.yt_label(), "AAC · YT");
+        f.abr = 256;
+        f.premium = true;
+        assert_eq!(f.yt_label(), "AAC 256k · YT Premium");
     }
 }
