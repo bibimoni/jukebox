@@ -268,7 +268,13 @@ fn status_line(app: &App, theme: &Theme, width: u16) -> Line<'static> {
 /// color.
 fn compact_yt_badge(app: &App, theme: &Theme) -> Span<'static> {
     use crate::yt::state::YtState;
+    // Provider Ready + a current `yt_error` (e.g. this track failed to
+    // resolve, or a command error) must not show `[Y ok]` next to `[ERR]`.
+    // Mirror the now-playing deck's source-status rule: treat that as an
+    // error badge until the error clears.
+    let effective_ready_error = app.yt_state == YtState::Ready && app.yt_error.is_some();
     let txt = match app.yt_state {
+        YtState::Ready if effective_ready_error => "[Y err]",
         YtState::Ready => "[Y ok]",
         YtState::Authenticating | YtState::AuthenticatedNotSynced | YtState::Synchronizing => {
             "[Y ~]"
@@ -284,7 +290,8 @@ fn compact_yt_badge(app: &App, theme: &Theme) -> Span<'static> {
         Color::Reset
     } else {
         match app.yt_state {
-            YtState::Ready => Color::Green,
+            YtState::Ready if !effective_ready_error => Color::Green,
+            YtState::Ready => Color::Red,
             YtState::ReadyStale
             | YtState::ProviderError
             | YtState::AuthExpired

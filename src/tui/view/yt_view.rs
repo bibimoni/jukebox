@@ -600,7 +600,11 @@ pub fn render_yt_tab_bar(f: &mut Frame, area: Rect, app: &App) {
 
     // Breadcrumb (right-aligned): `YouTube [ok]` / `YouTube [err]` / ...
     // Derived from the truthful `yt_state` machine (Issue 1).
-    let tag = yt_header_tag(app.yt_state);
+    let tag = if app.yt_state == crate::yt::state::YtState::Ready && app.yt_error.is_some() {
+        "[err]"
+    } else {
+        yt_header_tag(app.yt_state)
+    };
     let bc = format!("YouTube {tag}");
     let bc_w = disp_width(&bc);
     let gap = 2usize;

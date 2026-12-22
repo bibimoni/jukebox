@@ -914,6 +914,7 @@ pub fn render_big_in_pane(f: &mut Frame, area: Rect, app: &App) {
 fn yt_badge_str(app: &App) -> String {
     use crate::yt::state::YtState;
     match app.yt_state {
+        YtState::Ready if app.yt_error.is_some() => "[Y err]",
         YtState::Ready => "[Y ok]",
         YtState::Authenticating | YtState::AuthenticatedNotSynced | YtState::Synchronizing => {
             "[Y ~]"
