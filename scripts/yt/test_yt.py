@@ -7,6 +7,7 @@ No test runner required (uses unittest from the stdlib).
 import os
 import sys
 import unittest
+from unittest import mock
 
 # Make yt.py importable from this directory (insert at front so our yt.py
 # shadows any same-named module on the search path).
@@ -245,6 +246,49 @@ class ChartsTests(unittest.TestCase):
         entries = result["charts"]
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["title"], "ok")
+
+
+class ResolveTests(unittest.TestCase):
+    def test_fast_resolve_passes_remote_components_top_level_and_accepts_muxed(self):
+        """Regression: ejs:github must be a top-level yt-dlp option, and a
+        muxed format with audio is playable when YouTube hides audio-only
+        formats (SABR)."""
+        import yt as ytmod
+        captured = {}
+
+        def fake_extract(opts, url):
+            captured.update(opts)
+            return {
+                "title": "flos / 猫又おかゆ (Cover)",
+                "artist": "Nekomata Okayu",
+                "formats": [
+                    {
+                        "format_id": "18",
+                        "acodec": "mp4a.40.2",
+                        "vcodec": "avc1.42001E",
+                        "url": "https://example.invalid/audio-video.mp4",
+                        "abr": 96,
+                        "asr": 44100,
+                        "ext": "mp4",
+                    }
+                ],
+            }
+
+        with mock.patch.object(ytmod, "_extract_with_retry", side_effect=fake_extract), \
+             mock.patch.object(ytmod, "_browser_name", return_value=None), \
+             mock.patch.object(ytmod, "_cookie_pair", return_value=(None, None)):
+            result = ytmod.handle(
+                "resolve_url", {"video_id": "4muYzftomAE", "quality": "fast"}, MockYTM()
+            )
+        self.assertEqual(captured.get("remote_components"), ["ejs:github"])
+        self.assertNotIn(
+            "remote_components",
+            captured.get("extractor_args", {}).get("youtube", {}),
+        )
+        resolved = result["resolve"]
+        self.assertEqual(resolved["title"], "flos / 猫又おかゆ (Cover)")
+        self.assertEqual(resolved["codec"], "AAC")
+        self.assertEqual(resolved["url"], "https://example.invalid/audio-video.mp4")
 
 
 if __name__ == "__main__":

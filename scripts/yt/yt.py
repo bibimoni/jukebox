@@ -623,7 +623,7 @@ def handle(cmd, arg, ytm):
             # retry. This keeps home_suggestions and other quick requests
             # from waiting behind a stuck resolve.
             client_sets = [
-                {"player_client": ["tv_embedded", "mweb"]},
+                {"player_client": ["tv_embedded", "mweb"], "remote_components": ["ejs:github"]},
             ]
         authed = False
         cookiefile = None
@@ -659,6 +659,13 @@ def handle(cmd, arg, ytm):
             info = None
             last_err = None
             for yt_args in client_sets:
+                # `remote_components` is a TOP-LEVEL yt-dlp option, not a
+                # youtube extractor arg. Passing it under extractor_args made
+                # yt-dlp silently skip the EJS challenge solver, leaving only
+                # storyboard formats and a misleading "no playable audio"
+                # error on normal videos.
+                yt_args = dict(yt_args)
+                remote_components = yt_args.pop("remote_components", None)
                 opts = {
                     # Permissive: AAC preferred, else any audio (opus/m4a), else best.
                     # Don't restrict to acodec^=mp4a only — opus is fine for audio.
@@ -667,6 +674,8 @@ def handle(cmd, arg, ytm):
                     "noplaylist": True,
                     "extractor_args": {"youtube": yt_args},
                 }
+                if remote_components:
+                    opts["remote_components"] = remote_components
                 if cookiefile:
                     opts["cookiefile"] = cookiefile
                 try:
@@ -703,13 +712,32 @@ def handle(cmd, arg, ytm):
                 raise RuntimeError(msg)
 
             fmts = info.get("formats") or [info]
-            # AUDIO-only formats only: vcodec is none/None and acodec is not none.
-            audio = [f for f in fmts if (f.get("vcodec") in (None, "none")) and (f.get("acodec") or "none") != "none"]
+            # Prefer audio-only formats (vcodec none/None, real acodec, URL).
+            audio = [
+                f for f in fmts
+                if (f.get("vcodec") in (None, "none"))
+                and (f.get("acodec") or "none") != "none"
+                and f.get("url")
+            ]
             if not audio:
                 # info itself might be the audio format (single-format result).
-                audio = [info] if (info.get("vcodec") in (None, "none") and (info.get("acodec") or "none") != "none") else []
+                audio = [info] if (
+                    info.get("vcodec") in (None, "none")
+                    and (info.get("acodec") or "none") != "none"
+                    and info.get("url")
+                ) else []
             if not audio:
-                raise RuntimeError("no audio-only formats available for this video")
+                # YouTube's SABR experiment can hide all audio-only formats for
+                # some videos/accounts while still serving a muxed format with
+                # audio (e.g. itag 18, 360p MP4). mpv can demux its audio track,
+                # so accept a combined format rather than falsely reporting
+                # "no playable audio".
+                audio = [
+                    f for f in fmts
+                    if (f.get("acodec") or "none") != "none" and f.get("url")
+                ]
+            if not audio:
+                raise RuntimeError("no playable audio formats available for this video")
             # Prefer AAC (mp4a) for best mpv compatibility, then opus, then anything;
             # within a codec prefer higher abr (fall back to tbr / a heuristic).
             def _rank(f):
