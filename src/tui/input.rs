@@ -16,6 +16,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 
 use crate::reco::feedback::FeedbackAction;
 use crate::tui::app::{App, Overlay, View, YtTab};
+use crate::tui::keymap::Action;
+use crate::tui::pane::model::Direction;
 
 // ---------------------------------------------------------------------------
 // Key dispatch
@@ -38,6 +40,42 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         }
     }
 
+    // Pane prefix: `Ctrl+w` arms a one-shot prefix. The next key is
+    // interpreted by `pane::input::handle_prefix_key` (pane navigation
+    // in any mode, toggle edit mode, etc.). If the next key isn't a
+    // pane command, it falls through to normal dispatch. This keeps
+    // pane keybindings out of the existing keymap (no conflicts) while
+    // letting the user enter pane-edit mode from anywhere.
+    //
+    // Phase 6 (visual spec H6 / I4): emit a transient status toast when
+    // the prefix is armed so the user has feedback that `Ctrl+w` is
+    // waiting for the next key. Without this, the user has no indication
+    // that the prefix is armed — they may hesitate, forget, or be
+    // surprised when a non-pane key falls through to normal dispatch.
+    if app.keymap.action_for(key) == Some(Action::PanePrefix) {
+        app.pending_pane_prefix = true;
+        app.set_status_toast("Ctrl+w — hjkl move · e/E edit · Tab cycle · S status".into());
+        return;
+    }
+    if app.pending_pane_prefix {
+        app.pending_pane_prefix = false;
+        if crate::tui::pane::input::handle_prefix_key(app, key) {
+            return;
+        }
+        // Not a pane command — fall through to normal dispatch.
+    }
+    // Pane-edit mode: route to the pane-edit handler instead of the
+    // global match. The pane handler manages its own key set (split /
+    // close / resize / change-module / exit) and passes through global
+    // playback + quit keys. Overlay routing still happens first so
+    // pane-edit sub-modes (PaneSplitDirection, PaneModulePicker) work.
+    if app.pane_workspace.mode == crate::tui::pane::model::UiMode::PaneEdit
+        && app.overlay.is_none()
+        && crate::tui::pane::input::handle_pane_edit_key(app, key)
+    {
+        return;
+    }
+
     // Overlay-open routing: typing, n/N, Enter pick, Esc close.
     if app.overlay.is_some() {
         handle_overlay_key(app, key);
@@ -48,6 +86,41 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
     // clear. Navigation keys (arrows) fall through to normal dispatch and
     // operate on the filtered list.
     if app.filter.is_some() && handle_filter_key(app, key) {
+        return;
+    }
+
+    // YT content tabs (Home/Explore/Charts) handle Enter themselves: Enter
+    // plays the focused item from the tab's cursor, NOT the browse view's
+    // track column. The global keymap's `PlaybackPlaySelected` (bound to Enter)
+    // calls `play_selected()` which uses the browse view's cursor — wrong
+    // context for these tabs. Route Enter here BEFORE `dispatch_keymap_action`
+    // so the tab-specific handler fires instead.
+    if app.view == View::Youtube
+        && app.overlay.is_none()
+        && matches!(key.code, KeyCode::Enter)
+        && matches!(
+            app.yt_view.tab,
+            YtTab::Home | YtTab::Explore | YtTab::Charts
+        )
+    {
+        // Home tab: play the focused Home item.
+        if app.yt_view.tab == YtTab::Home && !app.yt_view.home.sections.is_empty() {
+            let home = app.yt_view.home.clone();
+            app.play_home_selection_from(&home);
+            return;
+        }
+        // Explore/Charts: play the focused playlist/track.
+        if app.yt_view.tab == YtTab::Explore {
+            app.play_explore_selection();
+            return;
+        }
+        if app.yt_view.tab == YtTab::Charts {
+            app.play_charts_selection();
+            return;
+        }
+    }
+
+    if dispatch_keymap_action(app, key) {
         return;
     }
 
@@ -82,7 +155,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
             app.yt_tab_fetch_on_visit();
             return;
         }
-        if matches!(key.code, KeyCode::Char('/')) {
+        if app.keymap.action_for(key) == Some(Action::SearchOpen) {
             app.yt_view.tab = YtTab::Search;
         }
         if matches!(key.code, KeyCode::Char('H')) {
@@ -337,64 +410,39 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         }
 
         // View switching: 1/2/3/4 = Artists/Playlists/Queue/YouTube.
-        (KeyCode::Char('1'), m) if m == KeyModifiers::NONE => switch_view(app, View::Artists),
-        (KeyCode::Char('2'), m) if m == KeyModifiers::NONE => switch_view(app, View::Playlists),
-        (KeyCode::Char('3'), m) if m == KeyModifiers::NONE => switch_view(app, View::Queue),
-        (KeyCode::Char('4'), m) if m == KeyModifiers::NONE => switch_view(app, View::Youtube),
+        // When the pane workspace is active (multiple panes OR pane edit
+        // mode), 1-4 change the FOCUSED pane's module instead of switching
+        // the global view — the pane renderer overrides app.view during
+        // render, so a global view switch would be invisible. Changing
+        // the focused pane's module matches the user's expectation: 1-4
+        // always controls what's in the focused pane.
+        (KeyCode::Char('1' | '2' | '3' | '4'), m) if m == KeyModifiers::NONE => {}
+        // `5` is only bound when the pane workspace is active — it
+        // changes the focused pane's module to Now Playing. There's no
+        // global `5` view to switch to (only 1-4 map to top-level
+        // views), so in the legacy single-view mode `5` is unbound.
+        (KeyCode::Char('5'), m) if m == KeyModifiers::NONE && app.pane_workspace.is_active() => {
+            app.pane_workspace.set_module(
+                app.pane_workspace.focused_pane,
+                crate::tui::pane::ModuleId::NowPlaying,
+            );
+            // No else: in legacy mode `5` falls through to `_ => {}`.
+        }
 
-        // Tab / Shift+Tab cycle view forward / backward. Real terminals
-        // report Shift+Tab as `BackTab` (ESC[Z); synthetic events use
-        // Tab+SHIFT — accept both.
-        (KeyCode::BackTab, _) => cycle_view(app, false),
-        (KeyCode::Tab, m) if m.contains(KeyModifiers::SHIFT) => cycle_view(app, false),
-        (KeyCode::Tab, _) => cycle_view(app, true),
-
-        // --- Playback -------------------------------------------------------
-        (KeyCode::Enter, _) => app.play_selected(),
-        (KeyCode::Char(' '), _) => {
-            // RC14-DEF-4: route through `toggle_pause` so wall-clock pause
-            // tracking stays in sync (used by the hi-res progress fallback).
-            app.toggle_pause();
-        }
-        (KeyCode::Char('>'), _) => {
-            if app.playlist_col_focused() {
-                app.adjust_playlist_col_width(1);
-            } else {
-                app.next();
-            }
-        }
-        (KeyCode::Char('<'), _) => {
-            if app.playlist_col_focused() {
-                app.adjust_playlist_col_width(-1);
-            } else {
-                app.prev();
-            }
-        }
-        (KeyCode::Char(','), _) => {
-            app.seek_by(-5.0);
-        }
-        (KeyCode::Char('.'), _) => {
-            app.seek_by(5.0);
-        }
-        (KeyCode::Char('+'), _) => app.volume_up(),
-        (KeyCode::Char('-'), _) => app.volume_down(),
-        (KeyCode::Char('m'), _) => app.toggle_mute(),
+        // Tab / Enter / playback / mode keys are dispatched through the
+        // keymap (`dispatch_keymap_action`) before this match so custom
+        // bindings replace the defaults cleanly.
+        (KeyCode::Tab, _) => {}
 
         // --- Modes ----------------------------------------------------------
-        (KeyCode::Char('z'), _) => app.cycle_shuffle(),
-        (KeyCode::Char('Z'), _) => app.reshuffle(),
-        (KeyCode::Char('r'), _) => app.cycle_repeat(),
+        (KeyCode::Char('z'), _) => {}
+        (KeyCode::Char('Z'), _) => {}
+        (KeyCode::Char('r'), _) => {}
         // `c` cycles continue mode (mode-dependent: see App::cycle_continue).
-        (KeyCode::Char('c'), _) => {
-            if app.playlist_col_focused() {
-                app.toggle_playlist_counts();
-            } else {
-                app.cycle_continue();
-            }
-        }
+        (KeyCode::Char('c'), _) => {}
         // `M` cycles the source mode Local → YouTube → Mixed → Local (never
         // stops playback).
-        (KeyCode::Char('M'), _) => app.cycle_mode(),
+        (KeyCode::Char('M'), _) => {}
         // I.2: `P` toggles the big player bar preference. Below the big-bar
         // minimum size the bar cannot appear, so show a toast and leave the
         // preference alone instead of silently flipping hidden state.
@@ -461,24 +509,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         }
 
         // --- Overlays -------------------------------------------------------
-        (KeyCode::Char('/'), _) => {
-            // Default the search scope to the active view: YouTube search in
-            // the Y view (explicit-submit — ytmusicapi is slow), local BM25
-            // elsewhere (instant, live). `Tab` inside the overlay toggles.
-            let scope = if app.view == crate::tui::app::View::Youtube {
-                crate::tui::app::SearchScope::Youtube
-            } else {
-                crate::tui::app::SearchScope::Local
-            };
-            app.overlay = Some(Overlay::Search {
-                input: String::new(),
-                results: Vec::new(),
-                cursor: 0,
-                scope,
-                submitted: None,
-                searching: false,
-            });
-        }
+        // `/`, `?`, `:` and `:` commands are keymap-dispatched above.
         // `f` inline filter on the focused column (spec §5.4). Only the
         // filterable list columns (Artists col 0, Playlists col 0) accept it;
         // elsewhere `f` is a no-op instead of opening a filter that narrows a
@@ -488,11 +519,6 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         {
             app.toggle_filter();
         }
-        (KeyCode::Char('?'), _) => {
-            app.help_scroll = 0;
-            app.help_from_home = false;
-            app.overlay = Some(Overlay::Help);
-        }
         (KeyCode::Char('a'), _) => {
             if let Some(track_id) = app.selected_track_id() {
                 app.overlay = Some(Overlay::PlaylistPicker {
@@ -501,12 +527,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
                 });
             }
         }
-        (KeyCode::Char(':'), _) => {
-            app.overlay = Some(Overlay::Command {
-                input: String::new(),
-                cursor: 0,
-            });
-        }
+        (KeyCode::Char(':'), _) => {}
         // `L` toggles the lyrics overlay for the currently-playing track.
         // Shows loading → available (synced/plain) / not found / error, with
         // synced-line highlighting by player.position(). `L` again (or Esc) closes.
@@ -520,11 +541,239 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
         // reachable via `:home`.
         (KeyCode::Char('H'), _) => app.open_home(),
         (KeyCode::Char('B'), _) => app.toggle_sidebar(),
-
         // --- Quit -----------------------------------------------------------
         (KeyCode::Char('q'), _) => app.quit(),
 
         _ => {}
+    }
+}
+
+fn dispatch_keymap_action(app: &mut App, key: KeyEvent) -> bool {
+    let Some(action) = app.keymap.action_for(key) else {
+        return false;
+    };
+    match action {
+        Action::PanePrefix => {
+            app.pending_pane_prefix = true;
+            app.set_status_toast("Ctrl+w — hjkl move · e/E edit · Tab cycle · S status".into());
+            true
+        }
+        Action::PaneEditToggle => {
+            use crate::tui::pane::model::UiMode;
+            if app.pane_workspace.mode == UiMode::PaneEdit
+                && app.overlay.is_none()
+                && app.rectangle_selection.is_none()
+            {
+                app.pane_workspace.exit_edit_mode();
+                app.set_status_toast("exited pane edit mode".into());
+            } else {
+                app.pane_workspace.enter_edit_mode();
+                app.set_status_toast(
+                    "EDIT MODE — hjkl move · v/x split · d close · m module · Esc exit".into(),
+                );
+            }
+            true
+        }
+        Action::PaneFocusLeft => crate::tui::pane::input::move_focus(app, Direction::Left),
+        Action::PaneFocusDown => crate::tui::pane::input::move_focus(app, Direction::Down),
+        Action::PaneFocusUp => crate::tui::pane::input::move_focus(app, Direction::Up),
+        Action::PaneFocusRight => crate::tui::pane::input::move_focus(app, Direction::Right),
+        Action::PaneCycleNext => crate::tui::pane::input::cycle_focus(app, true),
+        Action::PaneCyclePrev => crate::tui::pane::input::cycle_focus(app, false),
+        Action::NavigationViewArtists => {
+            app.switch_window(0);
+            true
+        }
+        Action::NavigationViewPlaylists => {
+            app.switch_window(1);
+            true
+        }
+        Action::NavigationViewQueue => {
+            app.switch_window(2);
+            true
+        }
+        Action::NavigationViewYoutube => {
+            let was_yt = app.view == View::Youtube;
+            app.switch_window(3);
+            if !was_yt {
+                app.set_status_toast("YT: 1-4 view · Tab cycle · [ ] tabs · Esc exit".into());
+            }
+            true
+        }
+        Action::NavigationViewCycleNext => {
+            cycle_view(app, true);
+            true
+        }
+        Action::NavigationViewCyclePrev => {
+            cycle_view(app, false);
+            true
+        }
+        Action::PlaybackResumeOrToggle => {
+            app.toggle_or_resume();
+            true
+        }
+        Action::PlaybackPlaySelected => {
+            app.play_selected();
+            true
+        }
+        Action::PlaybackNext => {
+            if app.playlist_col_focused() {
+                app.adjust_playlist_col_width(1);
+            } else {
+                app.next();
+            }
+            true
+        }
+        Action::PlaybackPrevious => {
+            if app.playlist_col_focused() {
+                app.adjust_playlist_col_width(-1);
+            } else {
+                app.prev();
+            }
+            true
+        }
+        Action::PlaybackSeekBack => {
+            app.seek_by(-5.0);
+            true
+        }
+        Action::PlaybackSeekForward => {
+            app.seek_by(5.0);
+            true
+        }
+        Action::VolumeUp => {
+            app.volume_up();
+            true
+        }
+        Action::VolumeDown => {
+            app.volume_down();
+            true
+        }
+        Action::VolumeMuteToggle => {
+            app.toggle_mute();
+            true
+        }
+        Action::ShuffleCycle => {
+            app.cycle_shuffle();
+            true
+        }
+        Action::ShuffleReshuffle => {
+            app.reshuffle();
+            true
+        }
+        Action::RepeatCycle => {
+            app.cycle_repeat();
+            true
+        }
+        Action::ContinueCycle => {
+            if app.playlist_col_focused() {
+                app.toggle_playlist_counts();
+            } else {
+                app.cycle_continue();
+            }
+            true
+        }
+        Action::SourceModeCycle => {
+            app.cycle_mode();
+            true
+        }
+        Action::YoutubeRefreshSurface => refresh_focused_youtube_surface(app),
+        Action::KeybindingsOpen => {
+            app.overlay = Some(Overlay::Keybindings {
+                cursor: 0,
+                capturing: false,
+            });
+            true
+        }
+        Action::HelpOpen => {
+            app.help_scroll = 0;
+            app.overlay = Some(Overlay::Help);
+            true
+        }
+        Action::SearchOpen => {
+            open_search_overlay(app);
+            true
+        }
+        Action::CommandOpen => {
+            app.overlay = Some(Overlay::Command {
+                input: String::new(),
+                cursor: 0,
+            });
+            true
+        }
+        Action::ArtworkToggle => {
+            app.toggle_artwork();
+            true
+        }
+        Action::NavigationWindow5 => {
+            switch_window_or_toast(app, 4);
+            true
+        }
+        Action::NavigationWindow6 => {
+            switch_window_or_toast(app, 5);
+            true
+        }
+        Action::NavigationWindow7 => {
+            switch_window_or_toast(app, 6);
+            true
+        }
+        Action::NavigationWindow8 => {
+            switch_window_or_toast(app, 7);
+            true
+        }
+        Action::NavigationWindow9 => {
+            switch_window_or_toast(app, 8);
+            true
+        }
+        Action::WindowManagerOpen => {
+            app.overlay = Some(Overlay::WindowManager {
+                cursor: app.windows.active_slot,
+                editing_label: None,
+                pending_move: None,
+            });
+            true
+        }
+    }
+}
+
+fn open_search_overlay(app: &mut App) {
+    let scope = if app.view == crate::tui::app::View::Youtube {
+        crate::tui::app::SearchScope::Youtube
+    } else {
+        crate::tui::app::SearchScope::Local
+    };
+    app.overlay = Some(Overlay::Search {
+        input: String::new(),
+        results: Vec::new(),
+        cursor: 0,
+        scope,
+        submitted: None,
+        searching: false,
+    });
+}
+
+fn refresh_focused_youtube_surface(app: &mut App) -> bool {
+    let focused_module = crate::tui::pane::input::focused_module(&app.pane_workspace);
+    let focused_yt_tab = match focused_module {
+        crate::tui::pane::ModuleId::YtHome => Some(YtTab::Home),
+        crate::tui::pane::ModuleId::YtExplore => Some(YtTab::Explore),
+        crate::tui::pane::ModuleId::YtCharts => Some(YtTab::Charts),
+        _ => None,
+    };
+    if let Some(tab) = focused_yt_tab.or_else(|| {
+        (app.view == View::Youtube
+            && matches!(
+                app.yt_view.tab,
+                YtTab::Home | YtTab::Explore | YtTab::Charts
+            ))
+        .then_some(app.yt_view.tab)
+    }) {
+        let saved = app.yt_view.tab;
+        app.yt_view.tab = tab;
+        app.refresh_yt_home_explore_charts();
+        app.yt_view.tab = saved;
+        true
+    } else {
+        false
     }
 }
 
@@ -538,6 +787,18 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent) {
         // state so no busy/Authenticating/AuthenticatedNotSynced lingers.
         if matches!(app.overlay, Some(Overlay::YtAuth { .. })) {
             app.cancel_yt_auth();
+        }
+        // Pane-edit sub-mode overlays (PaneSplitDirection /
+        // PaneModulePicker) return to PaneEdit mode on Esc, not Normal.
+        if matches!(
+            app.overlay,
+            Some(Overlay::PaneSplitDirection { .. } | Overlay::PaneModulePicker { .. })
+        ) {
+            app.pane_workspace
+                .set_mode(crate::tui::pane::model::UiMode::PaneEdit);
+            if matches!(app.overlay, Some(Overlay::PaneModulePicker { .. })) {
+                app.rectangle_selection = None;
+            }
         }
         if app.help_from_home && matches!(app.overlay, Some(Overlay::Help)) {
             // Help was stacked on Home: Esc pops one layer (Help) and restores
@@ -802,8 +1063,19 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent) {
                     // `render_command` (overlay.rs) prepends `:` for display.
                     // Storing `:` here would double it (`::yt`) on screen (DEF-010).
                     let known = [
-                        "queue", "yt", "lyrics", "diag", "help", "quit", "q", "home", "gen",
-                        "radio", "publish",
+                        "queue",
+                        "yt",
+                        "lyrics",
+                        "diag",
+                        "help",
+                        "quit",
+                        "q",
+                        "home",
+                        "gen",
+                        "radio",
+                        "publish",
+                        "keys",
+                        "keybindings",
                     ];
                     let prefix = input.trim_start_matches(':');
                     let matches: Vec<&str> = known
@@ -1724,6 +1996,230 @@ fn handle_overlay_key(app: &mut App, key: KeyEvent) {
             }
             app.overlay = Some(Overlay::Publication { state });
         }
+        // Pane-edit: split-direction picker. h/l/k/j or arrows choose
+        // the side; Esc cancels (handled at the top of this fn). On
+        // confirm, the PaneModulePicker overlay opens to pick the new
+        // pane's module. The overlay is put back before dispatch so the
+        // handler can take it itself (mirroring the existing pattern
+        // where each overlay handler receives the destructured fields).
+        Some(overlay @ Overlay::PaneSplitDirection { .. }) => {
+            app.overlay = Some(overlay);
+            let _ = crate::tui::pane::input::handle_split_direction_key(app, key);
+        }
+        // Pane-edit: module picker. j/k or arrows navigate the module
+        // list; Enter confirms (splits if `pending_split` is set, else
+        // changes the existing pane's module); Esc cancels (handled at
+        // the top of this fn).
+        Some(overlay @ Overlay::PaneModulePicker { .. }) => {
+            app.overlay = Some(overlay);
+            let _ = crate::tui::pane::input::handle_module_picker_key(app, key);
+        }
+        Some(Overlay::Keybindings {
+            mut cursor,
+            mut capturing,
+        }) => {
+            let actions = Action::editable_actions();
+            if capturing {
+                if let Some(action) = actions.get(cursor).copied() {
+                    app.keymap
+                        .set_primary_binding(action, crate::tui::keymap::KeySpec::from(key));
+                    match app.keymap.save() {
+                        Ok(()) => app.set_status_toast(format!(
+                            "saved {} = {}",
+                            action.label(),
+                            app.keymap.bindings_for(action).join(", ")
+                        )),
+                        Err(err) => {
+                            app.set_status_toast(format!("could not save keybindings: {err}"))
+                        }
+                    }
+                }
+                capturing = false;
+            } else {
+                match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        cursor = (cursor + 1).min(actions.len().saturating_sub(1));
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        cursor = cursor.saturating_sub(1);
+                    }
+                    KeyCode::Enter => capturing = true,
+                    _ => {}
+                }
+            }
+            app.overlay = Some(Overlay::Keybindings { cursor, capturing });
+        }
+        Some(Overlay::WindowManager {
+            cursor,
+            editing_label,
+            pending_move,
+        }) => {
+            use crate::tui::window::{FIRST_CUSTOM_SLOT, MAX_WINDOWS};
+            let mut cursor = cursor;
+            let mut editing_label = editing_label;
+            let mut pending_move = pending_move;
+
+            // Mode 1: Renaming.
+            if let Some(buf) = editing_label.as_mut() {
+                match key.code {
+                    KeyCode::Esc => {
+                        app.overlay = None;
+                        return;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(w) = app.windows.slots[cursor].as_mut() {
+                            if w.flags.can_rename {
+                                w.label = buf.clone();
+                            } else {
+                                app.set_status_toast("rename disabled for this window".into());
+                            }
+                        }
+                        app.overlay = None;
+                        return;
+                    }
+                    KeyCode::Backspace => {
+                        buf.pop();
+                    }
+                    KeyCode::Char(c) if !c.is_control() => {
+                        buf.push(c);
+                    }
+                    _ => {}
+                }
+                app.overlay = Some(Overlay::WindowManager {
+                    cursor,
+                    editing_label,
+                    pending_move: None,
+                });
+                return;
+            }
+
+            // Mode 2: Move target selection.
+            if pending_move.is_some() {
+                match key.code {
+                    KeyCode::Esc => {
+                        app.overlay = None;
+                        return;
+                    }
+                    KeyCode::Char(c) if ('1'..='9').contains(&c) => {
+                        let target = (c as u8 - b'1') as usize;
+                        let source = cursor;
+                        // Only customs can move (check flags).
+                        if let Some(sw) = app.windows.slots[source].as_ref() {
+                            if !sw.flags.can_move {
+                                app.set_status_toast("move disabled for this window".into());
+                                app.overlay = None;
+                                return;
+                            }
+                        }
+                        // Target must be a custom slot (4-8).
+                        if target < FIRST_CUSTOM_SLOT {
+                            app.set_status_toast("can't move to a builtin slot".into());
+                            app.overlay = None;
+                            return;
+                        }
+                        // Swap or move.
+                        let source_window = app.windows.slots[source].take();
+                        let target_window = app.windows.slots[target].take();
+                        app.windows.slots[target] = source_window;
+                        app.windows.slots[source] = target_window;
+                        // If the active window moved, update active_slot.
+                        if app.windows.active_slot == source {
+                            app.windows.active_slot = target;
+                        } else if app.windows.active_slot == target
+                            && app.windows.slots[source].is_some()
+                        {
+                            app.windows.active_slot = source;
+                        }
+                        app.set_status_toast("window moved".into());
+                        app.overlay = None;
+                        return;
+                    }
+                    _ => {}
+                }
+                app.overlay = Some(Overlay::WindowManager {
+                    cursor,
+                    editing_label: None,
+                    pending_move,
+                });
+                return;
+            }
+
+            // Mode 3: Normal.
+            match key.code {
+                KeyCode::Esc => {
+                    app.overlay = None;
+                    return;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    cursor = (cursor + 1) % MAX_WINDOWS;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    cursor = cursor.checked_sub(1).unwrap_or(MAX_WINDOWS - 1);
+                }
+                KeyCode::Char('c') => {
+                    if app.windows.customs_full() {
+                        app.set_status_toast("max 9 windows — delete one first".into());
+                    } else if let Some(slot) = app.windows.next_empty_custom_slot() {
+                        app.windows.slots[slot] =
+                            Some(crate::tui::window::Window::new_custom("New Window".into()));
+                        cursor = slot;
+                        app.set_status_toast(format!("created window at slot {}", slot + 1));
+                    }
+                }
+                KeyCode::Char('r') => {
+                    if let Some(w) = app.windows.slots[cursor].as_ref() {
+                        if w.flags.can_rename {
+                            editing_label = Some(w.label.clone());
+                        } else {
+                            app.set_status_toast("rename disabled for this window".into());
+                        }
+                    }
+                }
+                KeyCode::Char('d') => {
+                    if let Some(w) = app.windows.slots[cursor].as_ref() {
+                        if w.flags.can_delete {
+                            app.windows.slots[cursor] = None;
+                            if app.windows.active_slot == cursor {
+                                app.windows.active_slot = 0;
+                            }
+                            app.switch_window(app.windows.active_slot);
+                            app.set_status_toast("window deleted".into());
+                        } else {
+                            app.set_status_toast("delete disabled for this window".into());
+                        }
+                    }
+                    // If cursor now points at empty slot, move to nearest occupied.
+                    if app.windows.slots[cursor].is_none() && cursor >= FIRST_CUSTOM_SLOT {
+                        cursor = app
+                            .windows
+                            .iter_occupied()
+                            .map(|(i, _)| i)
+                            .next()
+                            .unwrap_or(0);
+                    }
+                }
+                KeyCode::Char('m') => {
+                    if let Some(w) = app.windows.slots[cursor].as_ref() {
+                        if w.flags.can_move {
+                            pending_move = Some(cursor);
+                        } else {
+                            app.set_status_toast("move disabled for this window".into());
+                        }
+                    }
+                }
+                KeyCode::Enter => {
+                    app.switch_window(cursor);
+                    app.overlay = None;
+                    return;
+                }
+                _ => {}
+            }
+            app.overlay = Some(Overlay::WindowManager {
+                cursor,
+                editing_label,
+                pending_move,
+            });
+        }
         None => {}
     }
 }
@@ -1893,6 +2389,15 @@ fn execute_command(app: &mut App, cmd: &str) {
         // `:home` — open the YouTube Home view (same as the `H` keybinding).
         "home" => {
             app.open_home();
+        }
+        // `:keys` / `:keybindings` — open the editable keybinding registry.
+        // This is the reliable fallback for terminals/window managers that
+        // reserve or transform Ctrl+k before crossterm can report it.
+        "keys" | "keybindings" => {
+            app.overlay = Some(Overlay::Keybindings {
+                cursor: 0,
+                capturing: false,
+            });
         }
         // `:gen` — open the playlist generator (same as `G` in the Y view).
         "gen" => {
@@ -2215,19 +2720,32 @@ fn switch_view(app: &mut App, view: View) {
     }
 }
 
+fn switch_window_or_toast(app: &mut App, slot: usize) {
+    if !app.switch_window(slot) {
+        app.set_status_toast(format!(
+            "no window at slot {} — press W to create",
+            slot + 1
+        ));
+    }
+}
+
 /// Cycle the browse view forward (`fwd=true`, Tab) or backward (Shift+Tab).
 fn cycle_view(app: &mut App, fwd: bool) {
-    let next = match (app.view, fwd) {
-        (View::Artists, true) => View::Playlists,
-        (View::Playlists, true) => View::Queue,
-        (View::Queue, true) => View::Youtube,
-        (View::Youtube, true) => View::Artists,
-        (View::Artists, false) => View::Youtube,
-        (View::Youtube, false) => View::Queue,
-        (View::Playlists, false) => View::Artists,
-        (View::Queue, false) => View::Playlists,
+    let occupied: Vec<usize> = app.windows.iter_occupied().map(|(i, _)| i).collect();
+    if occupied.is_empty() {
+        return;
+    }
+    let cur = occupied
+        .iter()
+        .position(|&i| i == app.windows.active_slot)
+        .unwrap_or(0);
+    let n = occupied.len();
+    let next = if fwd {
+        occupied[(cur + 1) % n]
+    } else {
+        occupied[cur.checked_sub(1).unwrap_or(n - 1)]
     };
-    switch_view(app, next);
+    app.switch_window(next);
 }
 
 // ---------------------------------------------------------------------------
@@ -2260,6 +2778,17 @@ pub fn handle_mouse_in_area(app: &mut App, m: MouseEvent, area: ratatui::layout:
     // is open so nothing behind the dialog changes playback or selection.
     if app.overlay.is_some() {
         return;
+    }
+    // Rectangle selection (Phase 2): when a selection is active and the mouse
+    // event lands inside the focused pane's inner rect, route to the selection
+    // handler before normal browse-click routing.
+    if app.rectangle_selection.is_some() {
+        if let Some(pane_inner) = crate::tui::pane::input::focused_pane_inner_rect(app) {
+            if rect_contains(pane_inner, m.column, m.row) {
+                crate::tui::pane::input::handle_rectangle_selection_mouse(app, m, pane_inner);
+                return;
+            }
+        }
     }
     match m.kind {
         MouseEventKind::ScrollUp => move_up(app),
@@ -2380,37 +2909,7 @@ fn seek_from_click(app: &mut App, col: u16, rect: ratatui::layout::Rect) {
 /// progress, volume, and flag controls); mini mode keeps the original 2-row
 /// transport + progress behaviour.
 fn handle_player_bar_click(app: &mut App, col: u16, row: u16, area: ratatui::layout::Rect) {
-    if area.height >= crate::tui::view::player_bar_big::BIG_BAR_HEIGHT {
-        use crate::tui::view::player_bar_big::geometry_big;
-        let geo = geometry_big(area);
-        if rect_contains(geo.progress, col, row) {
-            seek_from_click(app, col, geo.progress);
-            return;
-        }
-        if rect_contains(geo.volume, col, row) {
-            let pct = (col.saturating_sub(geo.volume.x) as f64 / geo.volume.width.max(1) as f64)
-                .clamp(0.0, 1.0);
-            app.set_volume((pct * 100.0).round() as u8);
-            return;
-        }
-        if rect_contains(geo.previous, col, row) {
-            app.prev();
-        } else if rect_contains(geo.play_pause, col, row) {
-            app.toggle_pause();
-        } else if rect_contains(geo.next, col, row) {
-            app.next();
-        } else if rect_contains(geo.shuffle, col, row) {
-            app.cycle_shuffle();
-        } else if rect_contains(geo.repeat, col, row) {
-            app.cycle_repeat();
-        } else if rect_contains(geo.continue_mode, col, row) {
-            app.cycle_continue();
-        } else if rect_contains(geo.mode, col, row) {
-            app.cycle_mode();
-        }
-        return;
-    }
-    let geo = crate::tui::view::player_bar::geometry(area);
+    let geo = crate::tui::view::now_playing_deck::geometry(area, app);
     if rect_contains(geo.progress, col, row) {
         seek_from_click(app, col, geo.progress);
         return;
@@ -2418,8 +2917,7 @@ fn handle_player_bar_click(app: &mut App, col: u16, row: u16, area: ratatui::lay
     if rect_contains(geo.previous, col, row) {
         app.prev();
     } else if rect_contains(geo.play_pause, col, row) {
-        // RC14-DEF-4: route through `toggle_pause` for pause-time tracking.
-        app.toggle_pause();
+        app.toggle_or_resume();
     } else if rect_contains(geo.next, col, row) {
         app.next();
     }
@@ -2482,17 +2980,6 @@ fn handle_browse_click(app: &mut App, col: u16, row: u16, area: ratatui::layout:
     }
     if col < content_x || col >= content_x + content_w {
         return;
-    }
-    // Right now-playing panel: clicks there are ignored (not mapped to a
-    // hidden browse column).
-    if crate::tui::view::now_playing_panel::is_visible(content_w) {
-        let pw = crate::tui::view::now_playing_panel::PANEL_WIDTH;
-        if content_w > pw + 40 {
-            let main_w = content_w - pw;
-            if col >= content_x + main_w {
-                return;
-            }
-        }
     }
     // Left rail is drawn only when the sidebar is not taking its place.
     let mut main_x = content_x;

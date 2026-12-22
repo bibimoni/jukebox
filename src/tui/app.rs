@@ -489,6 +489,40 @@ pub enum Overlay {
     Publication {
         state: crate::tui::view::publication::PublicationState,
     },
+    /// Pane-edit: choose which side to split the focused pane on. `s` in
+    /// PaneEdit mode opens this overlay; the user picks L/R/T/B with
+    /// `h/l/k/j` or arrow keys; on confirm the `PaneModulePicker` overlay
+    /// opens to pick the new pane's module.
+    PaneSplitDirection {
+        target_pane: crate::tui::pane::PaneId,
+    },
+    /// Pane-edit: pick a module to install in a pane. `m` in PaneEdit
+    /// mode opens this for the focused pane (no split); the split-
+    /// direction picker opens this with `pending_split = Some(side)` so
+    /// Enter both splits and assigns the module in one go. `j/k` or
+    /// arrows navigate; Enter confirms; Esc cancels.
+    PaneModulePicker {
+        target_pane: crate::tui::pane::PaneId,
+        /// `Some(side)` = the user picked this side in the
+        /// `PaneSplitDirection` overlay; Enter splits AND assigns the
+        /// module. `None` = change the existing pane's module (no split).
+        pending_split: Option<crate::tui::pane::model::Side>,
+        /// Cursor into `ModuleId::all()`.
+        cursor: usize,
+    },
+    /// Window manager overlay (`W`): create/rename/delete/move/switch windows.
+    WindowManager {
+        /// Cursor into the window list (0..MAX_WINDOWS).
+        cursor: usize,
+        /// Some when renaming the window at `cursor`; None otherwise.
+        editing_label: Option<String>,
+        /// Some(source_slot) when in move mode (next 1-9 key selects target).
+        pending_move: Option<usize>,
+    },
+    Keybindings {
+        cursor: usize,
+        capturing: bool,
+    },
 }
 
 /// Actions that can be confirmed via [`Overlay::Confirm`].
@@ -595,6 +629,30 @@ pub struct App {
     pub volume: u8,
     pub muted: bool,
     pub now_playing: Option<crate::source::TrackSource>,
+    /// Decoded album artwork for the current track (16×16 RGBA). `None` when
+    /// the user has not toggled the art panel on (`player_bar_state.artwork_enabled`),
+    /// when no cover was found, or while a YouTube thumbnail fetch is in flight.
+    /// Refreshed by `refresh_artwork_for_current_track` (called from `on_tick`
+    /// when `now_playing` changes).
+    pub artwork: Option<crate::artwork::Artwork>,
+    /// PNG-encoded artwork for the Kitty Graphics Protocol (full-res inline
+    /// image). `None` for half-block fallback (non-Kitty terminals). When
+    /// `kitty` mode is active, `refresh_artwork_for_current_track` decodes at
+    /// `kitty_width × kitty_height` and encodes to PNG; the event loop writes
+    /// the Kitty escape sequence after the frame is drawn.
+    pub artwork_png: Option<Vec<u8>>,
+    /// The terminal cell position (col, row) of the art panel, set during the
+    /// deck render (via Cell for interior mutability — the render path takes
+    /// `&App`). Used by the event loop to place the Kitty graphics escape
+    /// sequence after `terminal.draw()` flushes the buffer.
+    pub art_panel_rect: std::cell::Cell<Option<ratatui::layout::Rect>>,
+    /// Background thread fetching a YouTube thumbnail. Polled in `on_tick`;
+    /// when `is_finished()`, joined + decoded → `artwork`. `None` for local
+    /// tracks (decoded synchronously) or when no fetch is outstanding.
+    pub pending_artwork: Option<std::thread::JoinHandle<anyhow::Result<crate::artwork::Artwork>>>,
+    /// The track id the current `artwork` (or pending fetch) belongs to. Used
+    /// by `on_tick` to detect track changes and trigger a refresh.
+    pub artwork_track_id: Option<String>,
     pub dead: HashSet<String>,
     pub switch_sample_rate: bool,
     pub should_quit: bool,
@@ -920,6 +978,37 @@ pub struct App {
     pub player_bar_state: crate::tui::view::player_bar_big::PlayerBarState,
     pub sidebar_visible: bool,
     pub playlist_col: PlaylistColumnState,
+
+    // --- Modular pane-editing system (Phase 1) ---------------------------
+    /// The pane workspace: split tree + focused pane + interaction mode.
+    /// Owned by `App` as a single field; all layout logic lives in
+    /// [`crate::tui::pane`]. Inactive by default (single root leaf +
+    /// Normal mode) so a fresh app renders identically to today. The
+    /// pane system activates when the user splits or enters edit mode.
+    /// The module registry is process-global (see
+    /// [`crate::tui::pane::registry`]) — keeping it out of `App` avoids
+    /// a split-borrow conflict between `&app.pane_registry` (for module
+    /// lookup) and `&mut app` (which `PaneModule::render` needs).
+    pub pane_workspace: crate::tui::pane::PaneWorkspace,
+    /// The window manager: slot array + active slot. The active window's
+    /// pane workspace is mirrored in `pane_workspace` (the live field that
+    /// existing code reads). On window switch, we swap `pane_workspace`
+    /// to the new active window's workspace.
+    pub windows: crate::tui::window::Windows,
+    /// Pending `Ctrl+w` prefix: the next key is a pane command. Set by
+    /// `input::handle_key` when `Ctrl+w` is pressed; consumed by
+    /// [`crate::tui::pane::input::handle_prefix_key`] on the next key.
+    pub pending_pane_prefix: bool,
+    /// Active rectangle selection (Phase 2). `Some` when the user is in
+    /// the middle of picking a sub-region of the focused pane via `r`
+    /// in PaneEdit mode. Stored in normalized coords so it survives
+    /// terminal resize. The render layer draws the preview on top of
+    /// the focused pane; the input layer routes keys + mouse events to
+    /// the selection while it's active. Set to `None` on cancel (Esc)
+    /// or after the module picker confirms (the rectangle is converted
+    /// to split-tree ops and the selection is consumed).
+    pub rectangle_selection: Option<crate::tui::pane::RectangleSelection>,
+    pub keymap: crate::tui::keymap::Keymap,
 }
 
 /// Inline filter state for the `f` filter-on-focused-column (spec §5.4).
@@ -1014,6 +1103,83 @@ impl ContextResolver for ClonedResolver<'_> {
 }
 
 impl App {
+    /// Best-effort estimate of the main content area's `Rect` — where the
+    /// pane workspace lives. Used by the pane input layer for directional
+    /// focus movement (which needs pane rects; the actual rects are
+    /// recomputed on render). Returns a 1×1 rect if the terminal size is
+    /// unknown (the focus logic gracefully no-ops on degenerate input).
+    ///
+    /// This mirrors [`crate::tui::view::layout::overlay_content_area`]'s
+    /// top-level computation but uses the live terminal size from
+    /// `crossterm::terminal::size`. The render layer recomputes the
+    /// actual rects from the tree on every frame, so an imprecise
+    /// estimate here only affects focus movement (and only when the
+    /// terminal has been resized between frames — a rare race that
+    /// self-corrects on the next render).
+    pub fn pane_content_area(&self) -> ratatui::layout::Rect {
+        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let area = ratatui::layout::Rect::new(0, 0, w, h);
+        // Subtract the sidebar when render does, so pane focus uses the same
+        // coordinate frame as the rendered panes.
+        let main = if crate::tui::view::sidebar::is_visible(self, area.width) {
+            let sw = crate::tui::view::sidebar::sidebar_width(area.width);
+            if sw > 0 && area.width > sw {
+                let split = ratatui::layout::Layout::horizontal([
+                    ratatui::layout::Constraint::Length(sw),
+                    ratatui::layout::Constraint::Min(1),
+                ])
+                .split(area);
+                split[1]
+            } else {
+                area
+            }
+        } else {
+            area
+        };
+        crate::tui::view::layout::overlay_content_area(main)
+    }
+
+    /// Switch to window at slot `slot` (0-based). Swaps `pane_workspace`
+    /// to the new active window's workspace. Syncs `app.view` to the new
+    /// window's focused pane module. Returns false if the slot is empty.
+    /// Does NOT touch per-module state (cursors, yt_view) — those are shared.
+    pub fn switch_window(&mut self, slot: usize) -> bool {
+        if slot >= crate::tui::window::MAX_WINDOWS || self.windows.slots[slot].is_none() {
+            return false;
+        }
+        if slot == self.windows.active_slot {
+            // Already active. Still sync app.view in case it was mutated
+            // directly (e.g. a test setting app.view = View::Youtube without
+            // updating active_slot). No workspace swap needed.
+            let module = crate::tui::pane::input::focused_module(&self.pane_workspace);
+            if let Some(view) = crate::tui::pane::input::module_to_view(module) {
+                self.view = view;
+            }
+            if let Some(tab) = crate::tui::pane::input::module_to_yt_tab(module) {
+                self.yt_view.tab = tab;
+            }
+            return true;
+        }
+        // 1. Save current pane_workspace back into the old active window.
+        let old_slot = self.windows.active_slot;
+        if let Some(old_window) = self.windows.slots[old_slot].as_mut() {
+            old_window.pane_workspace = self.pane_workspace.clone();
+        }
+        // 2. Switch active_slot.
+        self.windows.active_slot = slot;
+        // 3. Load the new active window's workspace into pane_workspace.
+        self.pane_workspace = self.windows.active().pane_workspace.clone();
+        // 4. Sync app.view to the new focused pane's module.
+        let module = crate::tui::pane::input::focused_module(&self.pane_workspace);
+        if let Some(view) = crate::tui::pane::input::module_to_view(module) {
+            self.view = view;
+        }
+        if let Some(tab) = crate::tui::pane::input::module_to_yt_tab(module) {
+            self.yt_view.tab = tab;
+        }
+        true
+    }
+
     pub fn new(
         catalog: Catalog,
         player: Box<dyn Player>,
@@ -1064,6 +1230,7 @@ impl App {
             artist: String::new(),
             track_ids: vec![],
         });
+        let keymap = crate::tui::keymap::Keymap::load_or_default();
         App {
             catalog,
             player,
@@ -1083,6 +1250,11 @@ impl App {
             volume: 70,
             muted: false,
             now_playing: None,
+            artwork: None,
+            artwork_png: None,
+            art_panel_rect: std::cell::Cell::new(None),
+            pending_artwork: None,
+            artwork_track_id: None,
             dead: HashSet::new(),
             switch_sample_rate: true,
             should_quit: false,
@@ -1160,8 +1332,13 @@ impl App {
             status_toast: None,
             status_toast_at: None,
             player_bar_state: crate::tui::view::player_bar_big::PlayerBarState::default(),
-            sidebar_visible: true,
+            sidebar_visible: keymap.config.ui.sidebar_visible,
             playlist_col: PlaylistColumnState::default(),
+            pane_workspace: crate::tui::pane::PaneWorkspace::new(),
+            windows: crate::tui::window::Windows::default(),
+            pending_pane_prefix: false,
+            rectangle_selection: None,
+            keymap,
         }
     }
 
@@ -1240,15 +1417,31 @@ impl App {
                 // still shows SOMETHING instead of "nothing playing" while
                 // audio is clearly playing.
                 match self.yt_session.as_ref().and_then(|s| s.track_for(video_id)) {
-                    Some(rt) => Some(NowPlayingView {
-                        title: rt.title.clone(),
-                        artist: rt.artist.clone(),
-                        album: rt.album.clone(),
-                        source: ts.clone(),
-                        bit_depth: 0,
-                        sample_rate_hz: rt.fmt.as_ref().map(|f| f.sample_rate).unwrap_or(48000),
-                        fmt: rt.fmt.clone(),
-                    }),
+                    Some(rt) => {
+                        // Prefer the url_cache's fmt (tier source of truth —
+                        // premium wins when present) over track_cache's fmt,
+                        // which can lag when a track is re-cached by Home/
+                        // search AFTER its premium resolve already filled the
+                        // url_cache. Without this, the statusline / Now
+                        // Playing deck would show 129k forever even after the
+                        // 256k premium URL landed (send_resolve_premium is a
+                        // no-op when premium is already cached, so
+                        // track_cache.fmt is never re-filled).
+                        let fmt = self
+                            .yt_session
+                            .as_ref()
+                            .and_then(|s| s.cache_fmt_for(video_id))
+                            .or_else(|| rt.fmt.clone());
+                        Some(NowPlayingView {
+                            title: rt.title.clone(),
+                            artist: rt.artist.clone(),
+                            album: rt.album.clone(),
+                            source: ts.clone(),
+                            bit_depth: 0,
+                            sample_rate_hz: fmt.as_ref().map(|f| f.sample_rate).unwrap_or(48000),
+                            fmt,
+                        })
+                    }
                     None => {
                         // No cached metadata — the track is playing but the
                         // session's track_cache doesn't have it. Show
@@ -1500,6 +1693,7 @@ impl App {
                             self.now_playing = Some(crate::source::TrackSource::Local {
                                 track_id: id.clone(),
                             });
+                            self.on_local_track_started();
                             self.note_play_started(&id);
                             self.preload_next_url();
                             return;
@@ -1741,6 +1935,7 @@ impl App {
                         self.now_playing = Some(crate::source::TrackSource::Local {
                             track_id: id.to_string(),
                         });
+                        self.on_local_track_started();
                         self.note_play_started(id);
                         self.preload_next_url();
                     }
@@ -2160,6 +2355,14 @@ impl App {
     /// to history for `prev()`, switch the transport context, and start.
     fn play_in_context(&mut self, ctx: Context, start: &str) {
         self.dead.clear();
+        // Clear any stale pending playlist selection: if the user previously
+        // picked a playlist (which set pending_discover_play + fired
+        // get_playlist), and then picks a TRACK before the playlist response
+        // lands, the stale pending_discover_play would fire pending_discover_start
+        // when the response arrives — overriding the user's new selection with
+        // the playlist's first track. Clearing here ensures the user's latest
+        // pick wins.
+        self.pending_discover_play = None;
         if let Some(np) = self.now_playing.clone() {
             self.transport.push_history(np.id().to_string());
         }
@@ -2727,6 +2930,8 @@ impl App {
     /// and applies the result when the thread finishes.
     pub fn yt_setup(&mut self) {
         self.yt_error = None;
+        self.status_toast = None;
+        self.status_toast_at = None;
         // Immediately show the "setting up" toast so the user sees feedback
         // within one frame — the render loop runs between this key handler
         // return and the next tick.
@@ -2754,6 +2959,43 @@ impl App {
     /// - apply drained async responses (refresh lists → yt_lists, pre-resolve
     ///   → url_cache; Search/Tracks caching happens in Session::apply_pair).
     pub fn on_tick(&mut self) {
+        // Artwork: detect track changes and refresh. When the current
+        // track id differs from `artwork_track_id`, kick off a new fetch
+        // (local: synchronous decode; YouTube: background thread). This is
+        // lazy + self-contained — every track-start site doesn't need an
+        // explicit call; the first tick after a change picks it up.
+        let current_id = self.now_playing.as_ref().map(|t| t.id().to_string());
+        if current_id != self.artwork_track_id {
+            if self.player_bar_state.artwork_enabled {
+                self.refresh_artwork_for_current_track();
+            } else {
+                // Disabled: keep track id in sync so enabling later refreshes
+                // immediately, without re-decoding the previous track's art.
+                self.artwork = None;
+                self.artwork_png = None;
+                self.art_panel_rect.set(None);
+                self.pending_artwork = None;
+                self.artwork_track_id = current_id;
+            }
+        }
+        // Drain a completed background artwork fetch (YouTube thumbnail).
+        // Non-blocking: `is_finished()` never blocks. On join, the decoded
+        // RGBA buffer lands in `artwork`; on error, silently leave `artwork`
+        // as `None` (the deck shows the metadata-only layout).
+        if let Some(handle) = self.pending_artwork.take() {
+            if !handle.is_finished() {
+                self.pending_artwork = Some(handle);
+            } else {
+                if let Ok(Ok(art)) = handle.join() {
+                    if self.keymap.config.artwork.kitty || crate::artwork::kitty::is_kitty() {
+                        if let Ok(png) = crate::artwork::kitty::artwork_to_png(&art) {
+                            self.artwork_png = Some(png);
+                        }
+                    }
+                    self.artwork = Some(art);
+                }
+            }
+        }
         // Drain a completed background audio format switch (best-effort
         // cleanup — the thread already did the blocking CoreAudio work; we
         // just join + drop the handle so it doesn't leak). If the thread
@@ -3473,6 +3715,7 @@ impl App {
                             scope,
                             crate::yt::session::ErrorScope::Search(_)
                                 | crate::yt::session::ErrorScope::Resolve
+                                | crate::yt::session::ErrorScope::Watch
                         )
                     });
                     if !is_scoped_only {
@@ -3577,13 +3820,17 @@ impl App {
                         .items
                         .iter()
                         .map(|it| {
-                            if let Some(pid) = &it.playlist_id {
-                                crate::tui::view::home::HomeItem::playlist(
-                                    pid.clone(),
-                                    it.title.clone(),
-                                    false,
-                                )
-                            } else if let Some(vid) = &it.video_id {
+                            // Check video_id FIRST: ytmusicapi's get_home() returns
+                            // BOTH video_id and playlist_id for tracks (the
+                            // playlist_id is RDAMVM<video_id> — the radio auto-mix,
+                            // NOT a standalone playlist). Checking playlist_id
+                            // first would treat every track as a playlist, so
+                            // pressing Enter on a track would fire
+                            // send_get_playlist("RDAMVM<vid>") instead of
+                            // resolving the track — the user would hear a
+                            // different track (the playlist's first entry) or
+                            // nothing (RDAMVM is rejected by the guard).
+                            if let Some(vid) = &it.video_id {
                                 let artist = it.artist.clone().unwrap_or_default();
                                 // Cache the track metadata in the session so
                                 // `track_for(video_id)` resolves when the
@@ -3602,6 +3849,15 @@ impl App {
                                     vid.clone(),
                                     it.title.clone(),
                                     artist,
+                                    false,
+                                )
+                            } else if let Some(pid) = &it.playlist_id {
+                                // No video_id → standalone playlist (PL..., RDCL...,
+                                // LM..., etc.). These are real playlists, not
+                                // radio auto-mixes.
+                                crate::tui::view::home::HomeItem::playlist(
+                                    pid.clone(),
+                                    it.title.clone(),
                                     false,
                                 )
                             } else if let Some(bid) = &it.browse_id {
@@ -5341,6 +5597,128 @@ impl App {
         self.status_toast_at = Some(std::time::Instant::now());
     }
 
+    /// `A` — toggle the album-art panel on/off. Off by default per RC19-D15.
+    /// When toggled on, immediately refresh the artwork for the current track
+    /// (so the user sees the art without waiting for the next track change).
+    /// Sets a diagnostic status toast so the user knows exactly what state
+    /// they're in — including WHY art isn't showing (no track, no cover, etc.)
+    /// rather than silently showing nothing.
+    pub fn toggle_artwork(&mut self) {
+        self.player_bar_state.artwork_enabled = !self.player_bar_state.artwork_enabled;
+        if !self.player_bar_state.artwork_enabled {
+            self.set_status_toast("artwork off".to_string());
+            return;
+        }
+        // Diagnose the blocking conditions so the user knows WHY art isn't
+        // visible, not just that the toggle took effect.
+        match &self.now_playing {
+            None => {
+                self.set_status_toast("artwork on · no track playing".to_string());
+            }
+            Some(crate::source::TrackSource::Local { .. }) => {
+                self.set_status_toast("artwork on".to_string());
+                self.refresh_artwork_for_current_track();
+                if self.artwork.is_none() && self.pending_artwork.is_none() {
+                    let names = self
+                        .keymap
+                        .config
+                        .artwork
+                        .cover_names
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    self.set_status_toast(format!(
+                        "artwork on · no cover found (add {names} to the album dir)"
+                    ));
+                }
+            }
+            Some(crate::source::TrackSource::Remote { .. }) => {
+                self.set_status_toast("artwork on · fetching thumbnail…".to_string());
+                self.refresh_artwork_for_current_track();
+            }
+        }
+    }
+
+    /// Called when a LOCAL track successfully starts playing. Clears
+    /// YouTube-specific transient state (`yt_error`, `pending_play`) that
+    /// would otherwise leak into the local-track UI: the deck would show
+    /// "RESOLVING / Finding the stream…" (because `is_buffering` sees
+    /// `pending_play`) and the footer would show a stale `[ERR]` from the
+    /// previous remote track. Local tracks resolve synchronously and have
+    /// no YouTube error of their own.
+    pub fn on_local_track_started(&mut self) {
+        self.pending_play = None;
+        // Clear stale YouTube errors, but keep a local playback failure visible
+        // when the dead-track loop has just skipped to the next playable local
+        // track (the user still needs to know a file failed).
+        let keep_local_error = self
+            .yt_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("playback failed:") || e.starts_with("file not found:"));
+        if !keep_local_error {
+            self.yt_error = None;
+        }
+    }
+
+    /// Resolve the artwork for the current track. Local tracks decode the
+    /// `cover.jpg` (with `lossless` fallback) synchronously; YouTube tracks
+    /// spawn a background thread to fetch the thumbnail (polled in `on_tick`).
+    /// Clears any pending/loaded artwork first so a stale image never shows.
+    /// Dimensions and cover-name candidates come from `keymap.config.artwork`
+    /// (no hardcoded values).
+    pub fn refresh_artwork_for_current_track(&mut self) {
+        self.artwork = None;
+        self.artwork_png = None;
+        self.art_panel_rect.set(None);
+        self.pending_artwork = None;
+        let Some(ts) = self.now_playing.clone() else {
+            self.artwork_track_id = None;
+            return;
+        };
+        self.artwork_track_id = Some(ts.id().to_string());
+        let cfg = self.keymap.config.artwork.clone();
+        let use_kitty = cfg.kitty || crate::artwork::kitty::is_kitty();
+        let (decode_w, decode_h) = if use_kitty {
+            (cfg.kitty_width, cfg.kitty_height)
+        } else {
+            (cfg.width, cfg.height)
+        };
+        match ts {
+            crate::source::TrackSource::Local { track_id } => {
+                let Some(track) = self.track_by_id_fast(&track_id).cloned() else {
+                    return;
+                };
+                let source_root = self.catalog.source_root.clone();
+                let resolved = track.resolve_source(&source_root);
+                let Some(cover_path) =
+                    crate::artwork::discover_local_cover_with_names(&resolved, &cfg.cover_names)
+                else {
+                    return;
+                };
+                if let Ok(art) = crate::artwork::load_and_downscale(&cover_path, decode_w, decode_h)
+                {
+                    if use_kitty {
+                        if let Ok(png) = crate::artwork::kitty::artwork_to_png(&art) {
+                            self.artwork_png = Some(png);
+                        }
+                    }
+                    self.artwork = Some(art);
+                }
+            }
+            crate::source::TrackSource::Remote { video_id } => {
+                let quality = cfg.youtube_thumbnail_quality.clone();
+                let handle = std::thread::spawn(move || {
+                    crate::artwork::fetch_youtube_thumbnail_with_quality(
+                        &video_id, decode_w, decode_h, &quality,
+                    )
+                });
+                self.pending_artwork = Some(handle);
+            }
+        }
+    }
+
     /// RC11-DEF-014: resume the last-played track at its saved position.
     /// Captures a one-shot `pending_resume` so the next load of the matching
     /// track uses `load_at(pos)`; clears the `resume_hint` so it doesn't
@@ -6277,6 +6655,15 @@ impl App {
     /// `note_play_started`).
     fn set_play_start_offset(&mut self, offset: f64) {
         self.play_start_offset = offset.max(0.0);
+    }
+
+    /// Execute the action advertised by the deck's `[Space]` control.
+    pub fn toggle_or_resume(&mut self) {
+        if self.now_playing.is_none() && self.resume_hint.is_some() && self.pending_play.is_none() {
+            self.resume_last();
+        } else {
+            self.toggle_pause();
+        }
     }
 
     /// RC14-DEF-4: toggle pause/resume on the player backend AND track the

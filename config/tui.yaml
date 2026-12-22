@@ -1,0 +1,54 @@
+version: 1
+ui:
+  sidebar_visible: false
+  player_bar_hidden: false
+  pane_status_line_visible: true
+artwork:
+  width: 16
+  height: 16
+  cover_names: ["cover.jpg", "cover.jpeg", "cover.png", "folder.jpg", "folder.jpeg", "folder.png", "album.jpg", "album.jpeg", "album.png", "albumart.jpg", "albumart.jpeg", "albumart.png"]
+  youtube_thumbnail_quality: "hqdefault"
+  kitty: true
+  kitty_width: 300
+  kitty_height: 300
+keybindings:
+  pane.prefix: ["Ctrl+w"]
+  pane.edit.toggle: ["E"]
+  pane.focus_left: ["Alt+h"]
+  pane.focus_down: ["Alt+j"]
+  pane.focus_up: ["Alt+k"]
+  pane.focus_right: ["Alt+l"]
+  navigation.view_artists: ["1"]
+  navigation.view_playlists: ["2"]
+  navigation.view_queue: ["3"]
+  navigation.view_youtube: ["4"]
+  navigation.window_5: ["5"]
+  navigation.window_6: ["6"]
+  navigation.window_7: ["7"]
+  navigation.window_8: ["8"]
+  navigation.window_9: ["9"]
+  window.manager.open: ["W"]
+  navigation.view_cycle_next: ["Tab"]
+  navigation.view_cycle_prev: ["Shift+Tab"]
+  playback.play_selected: ["Enter"]
+  playback.resume_or_toggle: ["Space"]
+  playback.next: [">"]
+  playback.previous: ["<"]
+  playback.seek_back: [","]
+  playback.seek_forward: ["."]
+  volume.up: ["+"]
+  volume.down: ["-"]
+  volume.mute_toggle: ["m"]
+  shuffle.cycle: ["z"]
+  shuffle.reshuffle: ["Z"]
+  repeat.cycle: ["r"]
+  continue.cycle: ["c"]
+  source_mode.cycle: ["M"]
+  youtube.refresh_surface: ["R"]
+  keybindings.open: ["Ctrl+k"]
+  help.open: ["?"]
+  search.open: ["/"]
+  command.open: [":"]
+  artwork.toggle: ["A"]
+windows:
+  builtin_split_enabled: true

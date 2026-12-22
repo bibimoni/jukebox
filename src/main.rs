@@ -11,19 +11,50 @@ fn main() -> anyhow::Result<()> {
     // `verbose`. `Cmd::Play` applies it to the App after construction.
     let verbosity = cli::Verbosity::from_flags(args.quiet, args.verbose);
     match args.cmd.unwrap_or(Cmd::Play) {
-        Cmd::Config { args } => {
-            let _cfg = cli::ensure_config()?;
-            if !args.is_empty() {
-                eprintln!(
-                    "config edits are not yet supported; edit {}",
-                    config::config_path().display()
-                );
-            } else {
+        Cmd::Config { args: cfg_args } => {
+            if cfg_args.is_empty() {
+                let cfg = cli::ensure_config()?;
+                let _ = cfg;
                 println!("config: {}", config::config_path().display());
+                return Ok(());
+            }
+            // `jukebox config set <field> <value>`
+            let mut it = cfg_args.iter();
+            match (it.next().map(|s| s.as_str()), it.next(), it.next()) {
+                (Some("set"), Some(field), Some(value)) => {
+                    let mut cfg = config::Config::load()?.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no config found at {}; run `jukebox --source <path>` first",
+                            config::config_path().display()
+                        )
+                    })?;
+                    match field.as_str() {
+                        "source_dir" => {
+                            cfg.source_dir = cli::expand_tilde(value)?;
+                        }
+                        "filtered_dir" => {
+                            cfg.filtered_dir = cli::expand_tilde(value)?;
+                        }
+                        "player" => {
+                            cfg.player = match value.as_str() {
+                                "mpv" => config::PlayerKind::Mpv,
+                                "afplay" => config::PlayerKind::Afplay,
+                                _ => anyhow::bail!("unknown player: {value} (expected mpv or afplay)"),
+                            };
+                        }
+                        "switch_sample_rate" => {
+                            cfg.switch_sample_rate = matches!(value.as_str(), "true" | "yes" | "1");
+                        }
+                        _ => anyhow::bail!("unknown config field: {field} (settable: source_dir, filtered_dir, player, switch_sample_rate)"),
+                    }
+                    cfg.save()?;
+                    println!("saved {} = {}", field, value);
+                }
+                _ => anyhow::bail!("usage: jukebox config set <field> <value>"),
             }
         }
         Cmd::Play => {
-            let cfg = cli::ensure_config()?;
+            let cfg = cli::ensure_config_with(args.source, args.filtered)?;
             let cat_path = cfg.filtered_dir.join("catalog.json");
             // A missing/empty catalog means the user hasn't run `jukebox sync`
             // yet (or the last sync indexed 0 tracks). Surface a clear recovery
@@ -158,6 +189,7 @@ fn main() -> anyhow::Result<()> {
                         &layout.track_layout_mode,
                     );
                 app.sidebar_visible = layout.sidebar_visible;
+                app.player_bar_state.hidden = layout.player_bar_hidden;
                 app.playlist_col = jukebox::tui::app::PlaylistColumnState {
                     width: layout.playlist_col.width,
                     group_by_type: layout.playlist_col.group_by_type,
@@ -165,6 +197,30 @@ fn main() -> anyhow::Result<()> {
                 };
                 let (tw, _) = crossterm::terminal::size().unwrap_or((0, 0));
                 app.playlist_col.clamp_width(tw.max(1));
+                // Restore the pane workspace (Phase 1): the split tree +
+                // focused pane + next-id counter. Falls back to the
+                // default single- Artists-pane workspace if absent
+                // (fresh install or schema migration).
+                if let Some(dto) = layout.windows {
+                    app.windows = dto.into();
+                    // Sync app.pane_workspace and app.view / yt_view.tab to the
+                    // active window's focused pane module. Without this, the
+                    // tab bar highlights the saved window while the content
+                    // area still renders the default Artists view.
+                    app.pane_workspace = app.windows.active().pane_workspace.clone();
+                    let module = jukebox::tui::pane::input::focused_module(&app.pane_workspace);
+                    if let Some(view) = jukebox::tui::pane::input::module_to_view(module) {
+                        app.view = view;
+                    }
+                    if let Some(tab) = jukebox::tui::pane::input::module_to_yt_tab(module) {
+                        app.yt_view.tab = tab;
+                    }
+                } else if let Some(dto) = layout.pane_workspace {
+                    // Backward compat: old state without windows field.
+                    app.pane_workspace = dto.into();
+                    app.windows.slots[0].as_mut().unwrap().pane_workspace =
+                        app.pane_workspace.clone();
+                }
                 // RC11-DEF-014: restore the last-played track + position so a
                 // "resume" hint can show and `resume_last()` (R / Enter on the
                 // restored cursor) can seek to the saved position. The hint
@@ -235,7 +291,16 @@ fn main() -> anyhow::Result<()> {
                     // get_watch_playlist to fetch the radio queue (which
                     // caches track metadata) after the browser re-spawn
                     // completes. The hint will update when the metadata lands.
-                    app.pending_metadata_fetch = Some(id.clone());
+                    // ONLY fire when the title isn't already cached — if we
+                    // already have the real title (from track_cache or
+                    // context_tracks), the watch_playlist is unnecessary and
+                    // would surface a spurious error when the video is
+                    // unavailable (ytmusicapi raises "No content returned by
+                    // the server. Ensure you have access to RDAMVM<video_id>"
+                    // which would show as yt_error on every launch).
+                    if title == "previous track" {
+                        app.pending_metadata_fetch = Some(id.clone());
+                    }
                     // Re-fetch the source YouTube playlist so ALL context
                     // tracks get real titles (not "Loading…"). The previous
                     // session may have saved context tracks with empty titles
@@ -370,11 +435,14 @@ fn main() -> anyhow::Result<()> {
                 // Spawn failed (no python3 / missing script) and no cached
                 // lists — a hard failure, not retryable. The user needs :yt
                 // setup or an environment fix, not :yt auth or R.
+                //
+                // With workspace windows, the active window's focused pane
+                // drives app.view; we do NOT fall back to Artists here because
+                // that would desync the breadcrumb/tab bar from the rendered
+                // pane content (e.g. a saved YouTube pane still renders as
+                // YouTube while the top bar claims Artists).
                 app.yt_state = jukebox::yt::state::YtState::Failed;
                 app.yt_error = Some("YT sidecar could not start — run :yt setup".into());
-                if app.view == View::Youtube {
-                    app.view = View::Artists;
-                }
             }
             // else: session is None but cached lists exist — load_yt_lists_from_cache
             // already set ReadyStale; leave the cached lists visible.
@@ -422,7 +490,14 @@ fn main() -> anyhow::Result<()> {
                 },
                 track_layout_mode: app.player_bar_state.track_layout.as_str(),
                 sidebar_visible: app.sidebar_visible,
+                player_bar_hidden: app.player_bar_state.hidden,
                 playlist_col: &app.playlist_col,
+                pane_workspace: Some(&crate::tui::pane::persistence::PaneWorkspaceDto::from(
+                    &app.pane_workspace,
+                )),
+                windows: Some(&crate::tui::pane::persistence::WindowsDto::from(
+                    &app.windows,
+                )),
             });
             let _ = state::save_playlists(&app.playlists);
             let _ = state::save_command_history(&app.command_history);
@@ -435,7 +510,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         Cmd::Sync => {
-            let cfg = cli::ensure_config()?;
+            let cfg = cli::ensure_config_with(args.source, args.filtered)?;
             let script =
                 std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/standardize.sh");
             // Fall back to a sibling-of-binary location if running installed.

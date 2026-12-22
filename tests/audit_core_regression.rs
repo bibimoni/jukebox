@@ -10,7 +10,6 @@ use jukebox::tui::queue::{ContinueMode, RepeatMode, ShuffleMode};
 use jukebox::tui::view::layout::draw;
 use jukebox::tui::view::layout::player_bar_area;
 use jukebox::tui::view::player_bar::geometry;
-use jukebox::tui::view::player_bar_big::geometry_big;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use ratatui::Terminal;
@@ -199,18 +198,18 @@ fn app_play_pause_state_and_bar_labels_transition() {
     assert!(app.player.is_playing());
 
     let (text, _) = rendered(&mut app, 100, 30);
-    assert!(text.contains("[PLAYING]"), "playing label missing: {text}");
+    assert!(text.contains("PLAYING"), "playing label missing: {text}");
     handle_key(&mut app, key(' '));
     assert!(!app.player.is_playing(), "space should pause");
     assert!(app.pause_started_at.is_some());
     let (text, _) = rendered(&mut app, 100, 30);
-    assert!(text.contains("[PAUSED]"), "paused label missing: {text}");
+    assert!(text.contains("PAUSED"), "paused label missing: {text}");
     handle_key(&mut app, key(' '));
     assert!(app.player.is_playing(), "space should resume");
     assert!(app.pause_started_at.is_none());
     let (text, _) = rendered(&mut app, 100, 30);
     assert!(
-        text.contains("[PLAYING]"),
+        text.contains("PLAYING"),
         "playing label after resume: {text}"
     );
 }
@@ -602,14 +601,16 @@ fn repro_big_player_bar_mouse_click_next_works() {
     app.play_in_context_ids(vec!["t1".into(), "t2".into()], "t1");
     app.player_bar_state.big_pref = true;
     let area = Rect::new(0, 0, 120, 40);
-    // Big bar is the 10-row rect above the 2-row footer.
-    let big_area = Rect::new(0, 40 - 2 - 10, 120, 10);
-    let geo = geometry_big(big_area);
+    // Render once so the responsive deck picks its Wide breakpoint, then
+    // click the rendered Next control through the shared deck geometry.
+    let _ = rendered(&mut app, 120, 40);
+    let bar = jukebox::tui::view::layout::player_bar_area_for(&app, area).expect("deck area");
+    let geo = jukebox::tui::view::now_playing_deck::geometry(bar, &app);
     handle_mouse_in_area(&mut app, click(geo.next.x, geo.next.y), area);
     assert_eq!(
         app.now_playing.as_ref().map(|n| n.id()),
         Some("t2"),
-        "clicking next in the big player bar should advance the track"
+        "clicking next in the now-playing deck should advance the track"
     );
 }
 
@@ -763,7 +764,7 @@ fn repro_paused_track_is_not_mislabeled_buffering_by_next_preload() {
     assert!(!app.player.is_playing());
     let (text, _) = rendered(&mut app, 100, 30);
     assert!(
-        text.contains("[PAUSED]") && !text.contains("[BUFFERING]"),
+        text.contains("PAUSED") && !text.contains("BUFFERING"),
         "paused track with a background preload must show PAUSED, not BUFFERING: {text}"
     );
     let _ = std::fs::remove_file(&script);

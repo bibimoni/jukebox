@@ -393,8 +393,20 @@ fn async_loading_text(app: &App) -> Option<String> {
     if app.yt_lists_loading {
         return Some(format!("Loading YT lists{}", ellipsis()));
     }
-    if app.is_resolving() {
-        return Some(format!("Resolving{}", ellipsis()));
+    // Only show "Resolving…" in the footer when the user is actively waiting
+    // on a resolve (a pending cold-miss pick, or a remote track that isn't
+    // playing yet). A background premium preload while the user is PAUSED
+    // must NOT show "Resolving…" — the user isn't waiting on anything. The
+    // `pause_started_at` guard distinguishes "paused" from "buffering".
+    if app.is_resolving() && app.pause_started_at.is_none() {
+        let actively_buffering = app.pending_play.is_some()
+            || (matches!(
+                app.now_playing,
+                Some(crate::source::TrackSource::Remote { .. })
+            ) && !app.player.is_playing());
+        if actively_buffering {
+            return Some(format!("Resolving{}", ellipsis()));
+        }
     }
     None
 }

@@ -2,27 +2,27 @@
 source: tests/state_snapshots.rs
 expression: s
 ---
-VIEWS                      │Home │ Library │ Search │ Discover │ Radio │ Explore │ Charts                    YouTube [!]
-›   1 Artists              │
-›   2 Playlists            │                                       ⌕ YouTube Home
-›   3 Queue                │
-›   4 YouTube              │                                You're signed out of YouTube.
-────────────────────────   │
-DISCOVER                   │                  Connect to see your library, mixes, and recommendations:
-♫   H Home                 │                  • Run :yt auth browser <chrome|firefox|safari> to sign in
-✦   S Discover             │                              • Or paste cookies with :yt auth
-◎ :radio Radio             │
-◆ :gen Generator           │                      Local music is fully functional while signed out.
-────────────────────────   │
-TOOLS                      │
-/   / Search               │
-!   D Diagnostics          │
-?   ? Help                 │
-                           │
-                           │
-                           │
-                           │
-                           │
+1  │Home │ Library │ Search │ Discover │ Radio │ Explore │ Charts                                            YouTube [!]
+2  │
+3  │                                                   ⌕ YouTube Home
+4  │
+   │                                            You're signed out of YouTube.
+   │
+   │                              Connect to see your library, mixes, and recommendations:
+   │                              • Run :yt auth browser <chrome|firefox|safari> to sign in
+   │                                          • Or paste cookies with :yt auth
+   │
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-[STOPPED] ■ — nothing playing —  --:-- / --:--  ▸ Enter to play  --  PREF local · YT… · CONT off · SHUF off · RPT off
+╭─ NOW PLAYING ────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│— nothing playing —                                                                                                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│■ STOPPED                                                                                                             │
+│--:--  ────────────────────────────────────────────────────────────  --:--                                            │
+│[←] Previous   [Space] Play   [→] Next   Vol 70% ▰▰▰▰▰▰▰▱▱▱                                                           │
+│LOCAL                                                                                                                 │
+│Shuffle: Off   Repeat: Off   Continue: Off                                                                            │
+│Up next: Nothing queued                                                                                               │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 VIEW: youtube · SOURCE: local [Y —] · [!] YT: signed out — run :yt auth to reconnect

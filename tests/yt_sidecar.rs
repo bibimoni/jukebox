@@ -193,6 +193,32 @@ fn session_spawn_and_auth_status_no_cookies() {
     let _ = std::fs::remove_file(&script);
 }
 
+#[test]
+fn send_get_playlist_rejects_rdamvm_ids() {
+    // Defense-in-depth: RDAMVM-prefixed IDs are YouTube auto-radio playlists
+    // that ytmusicapi's get_playlist can't fetch. send_get_playlist must
+    // reject them silently (no request fired, no inflight state set) so
+    // the lazy-load path doesn't surface a provider error on every focus.
+    let python = std::path::PathBuf::from("python3");
+    let script = fake_script();
+    let mut s = jukebox::yt::session::Session::spawn(&python, &script, None).unwrap();
+    let rdamvm_id = "RDAMVMa14d52d954336de7".to_string();
+    s.send_get_playlist(rdamvm_id.clone()).unwrap();
+    // No request should be in flight — the guard rejected it.
+    assert!(
+        !s.playlist_loading(&rdamvm_id),
+        "RDAMVM id should not be in flight after send_get_playlist guard"
+    );
+    // A normal ID should still be accepted (the guard doesn't over-fire).
+    let normal_id = "PLr63a4d52d954336de7".to_string();
+    s.send_get_playlist(normal_id.clone()).unwrap();
+    assert!(
+        s.playlist_loading(&normal_id),
+        "normal playlist id should be in flight after send_get_playlist"
+    );
+    let _ = std::fs::remove_file(&script);
+}
+
 // ---------------------------------------------------------------------------
 // Home / Explore / Charts wire-protocol (Request + Response variants)
 // ---------------------------------------------------------------------------

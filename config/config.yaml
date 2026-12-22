@@ -1,0 +1,14 @@
+# jukebox app config — written by `jukebox` on first run, or copied as a
+# starting template. The defaults for source_dir / filtered_dir live in
+# src/config.rs (DEFAULT_SOURCE_DIR_NAME / DEFAULT_FILTERED_DIR_NAME) and
+# are shared with scripts/standardize.sh. Edit this file to override.
+version: 1
+# Default: ~/Music/lossless (DEFAULT_SOURCE_DIR_NAME). Set to your lossless
+# library root. standardize.sh reads this via yq.
+source_dir: ""
+# Default: <sibling of source_dir>/filtered_lossless (DEFAULT_FILTERED_DIR_NAME).
+# Set to your filtered-lossless output dir. standardize.sh reads this via yq.
+filtered_dir: ""
+player: mpv
+mpv_socket: "/tmp/jukebox-mpv.sock"
+switch_sample_rate: true

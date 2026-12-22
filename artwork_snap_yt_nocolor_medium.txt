@@ -1,0 +1,28 @@
+1:Artists │ 2:Playlists │ 3:Queue │ 4:YouTube                                                Artists
+VIEWS                  │┏Artists━━━━━━━━━━━━━━━┓┌Albums────────────────────┐┌Tracks────────────────┐
+›   1 Artists          │┃▸ 40mP                ┃│Cosmic Princess Kaguya!   ││▸  1 Remember — yuigo…│
+›   2 Playlists        │┃  9Lana               ┃│                          ││   2 Starry Sea — Aqu…│
+›   3 Queue            │┃  AIscream            ┃│                          ││   3 Watashiwa Watash…│
+›   4 YouTube          │┃  AKASAKI             ┃│                          ││   4 World is Mine (K…│
+───────────────────────│┃  AKUGETSU            ┃│                          ││   5 Ex-Otogibanashi… │
+DISCOVER               │┃  AMAYA IKKYU         ┃│                          ││   6 Happy Synthesize…│
+♫   H Home             │┃  ASK                 ┃│                          ││   7 A Symphony of Mo…│
+✦   S Discover         │┃  AZKi                ┃│                          ││   8 Reply — KZ 24bit…│
+◎ :radio Radio         │┃  Ado                 ┃│                          ││   9 ray (Cosmic Prin…│
+◆ :gen Generator       │┃  Aimer               ┃│                          ││  10 Melt (Kaguya ver…│
+───────────────────────│┗━━━━━━━━━━━━━━━━━━━━━━┛└──────────────────────────┘└──────────────────────┘
+────────────────────────────────────────────────────────────────────────────────────────────────────
+╭─ NOW PLAYING ────────────────────────────────────────────────────────────────────────────────────╮
+│Loading…                                                                                          │
+│YOUTUBE                                                                                           │
+│                                                                                                  │
+│                                                                                                  │
+│⏸ PAUSED  [Space] Play                                                                            │
+│0:00  ────────────────────────────────────────────────────────────  0:00                          │
+│[←] Previous   [Space] Play   [→] Next   Vol 70% ▰▰▰▰▰▰▰▱▱▱                                       │
+│YOUTUBE · ○ Disconnected                                                                          │
+│Shuffle: Off   Repeat: Off   Continue: Off                                                        │
+│Up next: Nothing queued                                                                           │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+VIEW: local · SOURCE: youtube [Y —]                                                                 
+Space resume · q quit · ? help · 1-4 view · > < next prev · M pref · / search                       

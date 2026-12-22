@@ -1,7 +1,7 @@
 //! Persistent UI state across sessions, backed by a small SQLite database.
 //!
 //! Right now this stores only the last-focused pane (Artists / Search / Queue)
-//! so the TUI reopens where you left it. The DB lives next to `config.yml` in
+//! so the TUI reopens where you left it. The DB lives next to `config.yaml` in
 //! the config dir. `clear()` wipes the saved state so the next launch defaults
 //! to the Artists pane.
 
@@ -19,7 +19,7 @@ pub const QUEUE: &str = "queue";
 /// Resolve the state DB path: `~/.config/jukebox/state.db`. Honors
 /// `$XDG_CONFIG_HOME`, else falls back to `~/.config` (via `dirs::home_dir`,
 /// NOT `dirs::config_dir` which returns `~/Library/Application Support` on
-/// macOS — the user's config.yml is at `~/.config/jukebox/` and all state
+/// macOS — the user's config is at `~/.config/jukebox/` and all state
 /// should live alongside it).
 ///
 /// The `/tmp/.config` fallback is acceptable here: `state.db` stores only UI
@@ -268,12 +268,28 @@ pub struct LayoutState {
     pub track_layout_mode: String,
     #[serde(default = "default_sidebar_visible")]
     pub sidebar_visible: bool,
+    /// Phase 9: persists `player_bar_state.hidden` so the `S` toggle
+    /// survives across sessions. Default false (bar visible).
+    #[serde(default)]
+    pub player_bar_hidden: bool,
     #[serde(default)]
     pub playlist_col: PlaylistColState,
+    /// Modular pane-editing workspace (Phase 1): the split tree + focused
+    /// pane + next-id counter. `None` on a fresh install or after a
+    /// schema migration (the workspace defaults to a single Artists
+    /// root pane). The DTO is serialized as JSON inside the SQLite state
+    /// row alongside the other UI prefs. `UiMode` is intentionally NOT
+    /// persisted — the app always starts in Normal mode.
+    #[serde(default)]
+    pub pane_workspace: Option<crate::tui::pane::persistence::PaneWorkspaceDto>,
+    /// Custom windows: slot array + active slot. Migrated from the old
+    /// `pane_workspace` field on first load. `None` on old state files.
+    #[serde(default)]
+    pub windows: Option<crate::tui::pane::persistence::WindowsDto>,
 }
 
 fn default_sidebar_visible() -> bool {
-    true
+    false
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -345,8 +361,11 @@ impl Default for LayoutState {
             last_cursor_playlist: 0,
             player_bar_mode: "mini".to_string(),
             track_layout_mode: "table".to_string(),
-            sidebar_visible: true,
+            sidebar_visible: false,
+            player_bar_hidden: false,
             playlist_col: PlaylistColState::default(),
+            pane_workspace: None,
+            windows: None,
         }
     }
 }
@@ -427,7 +446,14 @@ pub struct LayoutSave<'a> {
     pub player_bar_mode: &'a str,
     pub track_layout_mode: &'a str,
     pub sidebar_visible: bool,
+    /// Phase 9: persists `player_bar_state.hidden` (the `S` toggle).
+    pub player_bar_hidden: bool,
     pub playlist_col: &'a crate::tui::app::PlaylistColumnState,
+    /// Pane workspace DTO. `None` if the pane system hasn't been used
+    /// (a single Artists root pane is the default).
+    pub pane_workspace: Option<&'a crate::tui::pane::persistence::PaneWorkspaceDto>,
+    /// Custom windows DTO. `None` if the windows system hasn't been used.
+    pub windows: Option<&'a crate::tui::pane::persistence::WindowsDto>,
 }
 
 /// Save the layout (focus + widths + volume + shuffle/repeat) to `path`.
@@ -477,11 +503,14 @@ pub fn save_layout_at(path: &Path, input: &LayoutSave) -> Result<()> {
         player_bar_mode: input.player_bar_mode.to_string(),
         track_layout_mode: input.track_layout_mode.to_string(),
         sidebar_visible: input.sidebar_visible,
+        player_bar_hidden: input.player_bar_hidden,
         playlist_col: PlaylistColState {
             width: input.playlist_col.width,
             group_by_type: input.playlist_col.group_by_type,
             show_counts: input.playlist_col.show_counts,
         },
+        pane_workspace: input.pane_workspace.cloned(),
+        windows: input.windows.cloned(),
     })?;
     conn.execute(
         "INSERT INTO state (key, value) VALUES ('layout', ?1)
@@ -500,10 +529,26 @@ pub fn load_layout_at(path: &Path) -> Result<LayoutState> {
             r.get(0)
         })
         .ok();
-    match v {
-        Some(s) => Ok(serde_json::from_str(&s)?),
-        None => Ok(LayoutState::default()),
+    let mut state = match v {
+        Some(s) => serde_json::from_str::<LayoutState>(&s)?,
+        None => LayoutState::default(),
+    };
+    // Migration: if `windows` is None but `pane_workspace` is Some,
+    // migrate the old single-workspace format to the new windows format.
+    if state.windows.is_none() {
+        let mut windows = crate::tui::pane::persistence::WindowsDto::default();
+        if let Some(old_ws) = state.pane_workspace.take() {
+            // Put the saved pane tree into slot 0 (Artists builtin).
+            windows.slots[0] = Some(crate::tui::pane::persistence::WindowDto {
+                label: "Artists".into(),
+                pane_workspace: old_ws,
+                is_builtin: true,
+                flags: crate::tui::window::WindowFlags::builtin(true),
+            });
+        }
+        state.windows = Some(windows);
     }
+    Ok(state)
 }
 
 // --- Playlists ---

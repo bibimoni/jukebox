@@ -42,10 +42,10 @@ fn default_mpv_socket() -> PathBuf {
 
 /// Resolve the config file path.
 /// Always uses `~/.config/jukebox/` (not the macOS `~/Library/Application
-/// Support` — the user's config.yml is already at `~/.config/jukebox/` and
+/// Support` — the user's config lives at `~/.config/jukebox/` and
 /// all state should live alongside it).
 ///
-/// The `/tmp/.config` fallback is acceptable here: `config.yml` contains only
+/// The `/tmp/.config` fallback is acceptable here: `config.yaml` contains only
 /// the source dir path + player prefs (no secrets). Cookie secrets use
 /// `yt::session::cookies_file_opt()` which refuses the fallback.
 pub fn config_base() -> PathBuf {
@@ -56,17 +56,33 @@ pub fn config_base() -> PathBuf {
 }
 
 pub fn config_path() -> PathBuf {
+    config_base().join("jukebox").join("config.yaml")
+}
+
+pub fn legacy_config_path() -> PathBuf {
     config_base().join("jukebox").join("config.yml")
 }
 
+/// Default name of the lossless source directory (relative to the user's
+/// Music folder). Used by `cli::first_run` as the prompt default. The
+/// actual path is fully configurable via `config.yaml`'s `source_dir`.
+pub const DEFAULT_SOURCE_DIR_NAME: &str = "lossless";
+
+/// Default name of the filtered-lossless output directory (sibling of
+/// `source_dir`). Used by `Config::default_for` to derive `filtered_dir`
+/// on first run. The actual path is fully configurable via `config.yaml`'s
+/// `filtered_dir`. `standardize.sh` reads the same value from config via
+/// `yq`, falling back to this name only when config is missing.
+pub const DEFAULT_FILTERED_DIR_NAME: &str = "filtered_lossless";
+
 impl Config {
-    /// Derive a Config from a source dir: filtered_dir is the `filtered_lossless`
-    /// sibling of `source_dir`.
+    /// Derive a Config from a source dir: `filtered_dir` is the
+    /// `DEFAULT_FILTERED_DIR_NAME` sibling of `source_dir`.
     pub fn default_for(source_dir: PathBuf) -> Self {
         let filtered_dir = source_dir
             .parent()
-            .map(|p| p.join("filtered_lossless"))
-            .unwrap_or_else(|| PathBuf::from("filtered_lossless"));
+            .map(|p| p.join(DEFAULT_FILTERED_DIR_NAME))
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_FILTERED_DIR_NAME));
         Config {
             version: 1,
             source_dir,
@@ -78,10 +94,15 @@ impl Config {
     }
 
     pub fn load() -> Result<Option<Self>> {
-        let p = config_path();
-        if !p.exists() {
+        let canonical = config_path();
+        let legacy = legacy_config_path();
+        let p = if canonical.exists() {
+            canonical
+        } else if legacy.exists() {
+            legacy
+        } else {
             return Ok(None);
-        }
+        };
         let text = fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
         let cfg: Config =
             serde_yaml_compat(&text).with_context(|| format!("parsing {}", p.display()))?;
