@@ -1,9 +1,10 @@
 //! Auth, caching, and the autoplay radio cursor over a [`Sidecar`].
 //!
-//! [`Session`] owns one sidecar for the app's lifetime, the cookie material,
-//! and small caches: a video-id → [`RemoteTrack`] map (so the view layer can
-//! render titles for ids it's seen) and a 2-entry URL cache (current + next,
-//! so gapless handoff has the next URL ready).
+//! [`Session`] owns the main sidecar, a second one for slow premium resolves
+//! (spawned on first use), the cookie material, and small caches: a video-id →
+//! [`RemoteTrack`] map (so the view layer can render titles for ids it's seen)
+//! and a 2-entry URL cache (current + next, so gapless handoff has the next URL
+//! ready).
 //!
 //! [`RadioCursor`] drives the CONT=YouTube autoplay engine (spec §3.4): when a
 //! context exhausts, it asks the sidecar's `get_watch_playlist(radio=True)` for
@@ -20,7 +21,7 @@ use crate::yt::sidecar::Sidecar;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Which request kind a sidecar error came from, so `App::on_tick` can decide
 /// whether to touch the search overlay's `searching` flag (only a Search error
@@ -52,7 +53,7 @@ pub enum ErrorScope {
     Other,
 }
 
-/// One video_id's cached resolve(s). Holds BOTH a fast (tv_embedded, AAC 129k)
+/// One video_id's cached resolve(s). Holds BOTH a fast (mweb, AAC 129k)
 /// and a premium (tv/web, AAC 256k) URL so a premium pre-resolve doesn't evict
 /// the fast one we may already be playing. `fmt` is the best-known format
 /// (premium wins when present, so the UI shows the upgrade).
@@ -221,7 +222,7 @@ enum Pending {
     /// refresh's playlists could overwrite a fresh refresh's.
     Playlists(u64),
     Suggestions(u64),
-    /// A fast-tier resolve (tv_embedded, AAC 129k) outstanding.
+    /// A fast-tier resolve (mweb, AAC 129k) outstanding.
     Resolve(String),
     /// A premium-tier resolve (tv/web + EJS solver, AAC 256k) outstanding. Kept
     /// as a distinct variant so `matches` discriminates fast vs premium for the
@@ -301,8 +302,24 @@ impl Pending {
     }
 }
 
+/// The process that serves premium resolves, so a ~10s premium resolve never
+/// delays the fast one that starts playback. `pending` pairs its replies only.
+struct PremiumSidecar {
+    sidecar: Sidecar,
+    pending: std::collections::VecDeque<Pending>,
+}
+
 pub struct Session {
     sidecar: Sidecar,
+    /// When `sidecar` was started. A browser-cookies file older than this is
+    /// from an earlier process, possibly another account.
+    sidecar_since: SystemTime,
+    /// `None` until the first premium resolve, and after it dies.
+    premium: Option<PremiumSidecar>,
+    /// Spawns since the premium process last replied, and the latest spawn
+    /// (same backoff limits as the main sidecar).
+    premium_attempts: u32,
+    premium_last_spawn: Option<Instant>,
     cookies: Option<String>,
     /// Browser profile to read cookies from (`"chrome"` etc.), when set instead
     /// of a pasted cookies file. Mutually exclusive with `cookies`.
@@ -319,8 +336,8 @@ pub struct Session {
     /// premium resolve fills the `premium` slot WITHOUT evicting `fast`, so the
     /// fast URL stays playable until the premium swap.
     url_cache: Vec<CachedResolve>,
-    /// FIFO of in-flight request kinds, paired one-to-one with drained responses
-    /// (the sidecar replies in send order). Lets fire-and-forget sends
+    /// FIFO of request kinds in flight on `sidecar`, paired one-to-one with its
+    /// responses (it replies in send order). Lets fire-and-forget sends
     /// (refresh, pre-resolve) interleave safely with sync roundtrips.
     pending: std::collections::VecDeque<Pending>,
     /// A fast-tier resolve currently outstanding (only one at a time).
@@ -489,6 +506,10 @@ impl Session {
         let sidecar = Sidecar::spawn(python, script, cookies.clone(), None, None)?;
         Ok(Session {
             sidecar,
+            sidecar_since: SystemTime::now(),
+            premium: None,
+            premium_attempts: 0,
+            premium_last_spawn: None,
             cookies,
             browser: None,
             track_cache: HashMap::new(),
@@ -545,6 +566,10 @@ impl Session {
         let sidecar = Sidecar::spawn(python, script, None, Some(browser.clone()), Some(cf))?;
         Ok(Session {
             sidecar,
+            sidecar_since: SystemTime::now(),
+            premium: None,
+            premium_attempts: 0,
+            premium_last_spawn: None,
             cookies: None,
             browser: Some(browser),
             track_cache: HashMap::new(),
@@ -708,8 +733,16 @@ impl Session {
         // SYNC-48 fix: clear inflight state before respawn so stale requests
         // from the killed sidecar don't block future fetches.
         self.clear_all_caches();
-        self.sidecar = Sidecar::spawn(python, script, None, None, None)?;
+        self.replace_sidecar(Sidecar::spawn(python, script, None, None, None)?);
         Ok(())
+    }
+
+    /// Swap in a new main sidecar. The old one's unanswered requests go with it,
+    /// or they would be paired with the new one's replies.
+    fn replace_sidecar(&mut self, new: Sidecar) {
+        self.sidecar = new;
+        self.pending.clear();
+        self.sidecar_since = SystemTime::now();
     }
 
     /// Clear all in-memory caches + cancel in-flight requests (S2.6.2).
@@ -740,7 +773,11 @@ impl Session {
         self.pending_playlist_queue.clear();
         self.search_inflight = None;
         self.resolve_inflight = None;
-        self.premium_resolve_inflight = None;
+        // The premium process holds the old credentials; the next premium
+        // resolve spawns one with the new ones.
+        self.drop_premium();
+        self.premium_attempts = 0;
+        self.premium_last_spawn = None;
         self.lyrics_inflight = None;
         self.discover_inflight = false;
         self.home_inflight = false;
@@ -771,7 +808,13 @@ impl Session {
         self.browser = None;
         // SYNC-48 fix: clear inflight state before respawn.
         self.clear_all_caches();
-        self.sidecar = Sidecar::spawn(python, script, self.cookies.clone(), None, None)?;
+        self.replace_sidecar(Sidecar::spawn(
+            python,
+            script,
+            self.cookies.clone(),
+            None,
+            None,
+        )?);
         Ok(())
     }
 
@@ -789,7 +832,13 @@ impl Session {
         let cf = cookies_file_opt()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
-        self.sidecar = Sidecar::spawn(python, script, None, Some(browser), Some(cf))?;
+        self.replace_sidecar(Sidecar::spawn(
+            python,
+            script,
+            None,
+            Some(browser),
+            Some(cf),
+        )?);
         Ok(())
     }
 
@@ -1286,17 +1335,95 @@ impl Session {
         }
     }
 
+    /// Kill the premium process, if any, and forget what it was asked.
+    fn drop_premium(&mut self) {
+        self.premium = None;
+        self.premium_resolve_inflight = None;
+    }
+
+    /// The cookies the main sidecar decrypted from the browser, or `None` if it
+    /// hasn't written them (yet). The premium process gets these instead of
+    /// reading the browser itself, which could prompt for the Keychain.
+    fn browser_cookies(&self) -> Option<String> {
+        let path = self.sidecar.cookies_file.as_ref()?;
+        if std::fs::metadata(path).ok()?.modified().ok()? < self.sidecar_since {
+            return None;
+        }
+        // yt-dlp rewrites this file in place; no final newline = half written.
+        std::fs::read_to_string(path)
+            .ok()
+            .filter(|s| s.ends_with('\n'))
+    }
+
+    /// Send a premium resolve to its own process, spawning it if needed.
+    fn send_premium(&mut self, req: &Request) -> Result<()> {
+        if self.premium.is_none() {
+            if self.premium_attempts >= RESPAWN_MAX
+                || self
+                    .premium_last_spawn
+                    .is_some_and(|t| t.elapsed() < RESPAWN_GAP)
+            {
+                return Err(anyhow!("premium sidecar respawn backoff"));
+            }
+            let cookies = if self.browser.is_some() {
+                let c = self.browser_cookies();
+                Some(c.ok_or_else(|| anyhow!("browser cookies not ready"))?)
+            } else {
+                self.cookies.clone()
+            };
+            self.premium_attempts += 1;
+            self.premium_last_spawn = Some(Instant::now());
+            self.premium = Some(PremiumSidecar {
+                sidecar: self.sidecar.spawn_sibling(cookies)?,
+                pending: std::collections::VecDeque::new(),
+            });
+        }
+        let p = self.premium.as_mut().expect("just spawned");
+        p.pending.push_back(Self::kind_for(req));
+        let sent = p.sidecar.send(req);
+        if sent.is_err() {
+            self.drop_premium();
+        }
+        sent
+    }
+
+    /// Next ready response from the main or the premium process, with the oldest
+    /// request in flight on that same process. A premium process that died is
+    /// dropped, so its resolve doesn't stay in flight forever.
+    fn try_recv_paired(&mut self, premium: bool) -> Result<Option<(Option<Pending>, Response)>> {
+        if !premium {
+            let resp = self.sidecar.try_recv()?;
+            return Ok(resp.map(|r| (self.pending.pop_front(), r)));
+        }
+        let Some(p) = self.premium.as_mut() else {
+            return Ok(None);
+        };
+        match p.sidecar.try_recv() {
+            Ok(resp) => Ok(resp.map(|r| {
+                self.premium_attempts = 0;
+                (p.pending.pop_front(), r)
+            })),
+            Err(e) => {
+                self.drop_premium();
+                Err(e)
+            }
+        }
+    }
+
     fn roundtrip(&mut self, req: Request, deadline: Duration) -> Result<Response> {
         let kind = Self::kind_for(&req);
-        self.pending.push_back(kind.clone());
-        self.sidecar.send(&req)?;
+        let premium = matches!(kind, Pending::ResolvePremium(_));
+        if premium {
+            self.send_premium(&req)?;
+        } else {
+            self.pending.push_back(kind.clone());
+            self.sidecar.send(&req)?;
+        }
         let target = kind.clone();
         let start = Instant::now();
         loop {
-            match self.sidecar.try_recv()? {
-                Some(resp) => {
-                    // Pair with the oldest in-flight kind (FIFO).
-                    let pk = self.pending.pop_front();
+            match self.try_recv_paired(premium)? {
+                Some((pk, resp)) => {
                     let Some(pk) = pk else {
                         return Ok(resp);
                     };
@@ -1342,20 +1469,13 @@ impl Session {
     /// any extra mapping. Non-blocking.
     pub fn drain_paired(&mut self) -> Vec<Response> {
         let mut out = Vec::new();
-        loop {
-            match self.sidecar.try_recv() {
-                Ok(Some(resp)) => {
-                    let kind = self.pending.pop_front();
-                    if let Some(k) = kind {
-                        let target = k.clone();
-                        self.apply_pair(k, resp.clone(), &target);
-                    }
-                    out.push(resp);
+        for premium in [false, true] {
+            while let Ok(Some((kind, resp))) = self.try_recv_paired(premium) {
+                if let Some(k) = kind {
+                    let target = k.clone();
+                    self.apply_pair(k, resp.clone(), &target);
                 }
-                Ok(None) => break,
-                Err(_) => {
-                    break;
-                }
+                out.push(resp);
             }
         }
         out
@@ -1408,7 +1528,7 @@ impl Session {
         Ok(())
     }
 
-    /// Fire-and-forget: pre-resolve a FAST (tv_embedded, ~1.3s, AAC 129k) stream
+    /// Fire-and-forget: pre-resolve a FAST (mweb, ~3-4s, AAC 129k) stream
     /// URL for `video_id` so a cache miss at play time is instant. Only one fast
     /// resolve at a time (`resolve_inflight`); no-op if a fast URL is already
     /// cached or one is in flight. Non-blocking.
@@ -1432,9 +1552,9 @@ impl Session {
     /// AAC 256k) stream URL for `video_id`. Used by `preload_next_url` so the
     /// next track's 256k URL is ready before it starts (gapless Premium), and
     /// by the progressive-upgrade path to upgrade a playing fast stream to 256k.
-    /// Independent inflight guard from the fast resolve, so a fast sync + a
-    /// premium preload can run concurrently. No-op if premium is already cached
-    /// or in flight.
+    /// Runs on its own sidecar process, so it never delays a fast resolve. No-op
+    /// if premium is already cached or in flight. `Err` means nothing was sent
+    /// (browser cookies not written yet, or respawn backoff); call again later.
     pub fn send_resolve_premium(&mut self, video_id: String) -> Result<()> {
         if self.premium_resolve_inflight.is_some() {
             return Ok(());
@@ -1442,13 +1562,11 @@ impl Session {
         if self.url_for_premium(&video_id).is_some() {
             return Ok(()); // premium already resolved
         }
-        self.premium_resolve_inflight = Some(video_id.clone());
-        self.pending
-            .push_back(Pending::ResolvePremium(video_id.clone()));
-        self.sidecar.send(&Request::ResolveUrl {
-            video_id,
+        self.send_premium(&Request::ResolveUrl {
+            video_id: video_id.clone(),
             quality: "premium".to_string(),
         })?;
+        self.premium_resolve_inflight = Some(video_id);
         Ok(())
     }
 
@@ -1813,8 +1931,8 @@ impl Session {
 
     /// Liveness probe: a cheap ping roundtrip. Used at launch to confirm the
     /// sidecar process responded (and thus ytmusicapi init didn't fail hard +
-    /// exit). A network-flavored init failure prints the error and sets
-    /// `have=False`, but the sidecar stays alive to serve ping/auth_status —
+    /// exit). After a network-flavored init failure the sidecar stays
+    /// alive to serve ping/auth_status/resolve_url —
     /// so this returning Ok doesn't guarantee YouTube is reachable. A timeout
     /// here means the process is wedged/dead, which is what launch wants.
     pub fn ping(&mut self) -> Result<()> {
@@ -1855,7 +1973,7 @@ impl Session {
     /// Prefer `send_resolve` (fire-and-forget) for pre-fetching so the hot path
     /// can hit `url_for` instead of blocking.
     /// Resolve a stream URL + format for `video_id` (synchronous). `quality`
-    /// selects the tier: `"fast"` (tv_embedded, ~1-2s, AAC 129k) for the instant
+    /// selects the tier: `"fast"` (mweb, ~3-4s, AAC 129k) for the instant
     /// play-time resolve, or `"premium"` (tv/web + EJS solver, ~10-15s, AAC
     /// 256k). `roundtrip`'s pairing already caches the URL + format. Prefer the
     /// fire-and-forget `send_resolve` / `send_resolve_premium` for pre-fetching

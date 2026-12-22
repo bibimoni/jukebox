@@ -54,7 +54,7 @@ pub struct Sidecar {
     /// Persistent path the sidecar writes the decrypted browser cookies to
     /// (via JUKEBOX_YT_COOKIES_FILE env), so the next launch can load them
     /// without re-reading the Keychain. None for the pasted/guest path.
-    cookies_file: Option<String>,
+    pub(crate) cookies_file: Option<String>,
     python: std::path::PathBuf,
     script: std::path::PathBuf,
 }
@@ -140,6 +140,12 @@ impl Sidecar {
             python: python.to_path_buf(),
             script: script.to_path_buf(),
         })
+    }
+
+    /// Spawn a second process with the same interpreter and script. It takes
+    /// `cookies` only, never a browser, so it can't cause a Keychain prompt.
+    pub fn spawn_sibling(&self, cookies: Option<String>) -> Result<Self> {
+        Sidecar::spawn(&self.python, &self.script, cookies, None, None)
     }
 
     /// Send a request. Writes one JSON line to the child's stdin + flush.

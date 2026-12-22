@@ -22,9 +22,10 @@ _BC3_JAR = None        # http.cookiejar.CookieJar, or None if not yet/unreadable
 _BC3_JAR_ERR = None    # str error if the read failed (no retry)
 # Persistent cookies.txt path once written (0600), or None if not yet written.
 # When JUKEBOX_YT_COOKIES_FILE is set the decrypted jar is written there ONCE
-# and reused across calls; the next app launch loads it without re-reading the
-# Keychain. When no persistent path is set, _browser_cookies_file returns the
-# content and the caller writes a short-lived temp file (0600) per resolve_url,
+# and reused across calls; the next app launch and the Rust side's premium
+# sidecar (which gets its content via JUKEBOX_YT_COOKIES) load it without
+# re-reading the Keychain. When no persistent path is set,
+# _browser_cookies_file returns the content and the caller writes a short-lived temp file (0600) per resolve_url,
 # unlinking it immediately after yt-dlp reads it — no long-lived temp cookie
 # file can leak on SIGKILL/crash (defense-in-depth).
 _BC3_FILE = None
@@ -588,15 +589,14 @@ def handle(cmd, arg, ytm):
         return {"watch_playlist": [_track(t) for t in res.get("tracks", [])]}
     if cmd == "resolve_url":
         # Two tiers, selected by the request's "quality" field:
-        #   "fast" (default) → tv_embedded/mweb, ~1.3s, NO nsig solver, caps at
-        #     itag 140 (AAC 129k). Used for instant starts when premium isn't
-        #     ready yet.
+        #   "fast" (default) → mweb, ~3-4s, caps at itag 140 (AAC 129k). Used
+        #     to start playback when premium isn't ready yet.
         #   "premium" → tv/web + the deno EJS nsig solver (remote_components),
         #     ~10-15s, reaches itag 141 (AAC 256k, Premium). Used for preloading
         #     the next track ahead of time (gapless Premium) + progressive
         #     upgrade of a playing fast stream to 256k.
         # The `format` string is identical for both — the player_client gates
-        # which formats YouTube OFFERS (tv_embedded caps at 140; tv/web reach
+        # which formats YouTube OFFERS (mweb caps at 140; tv/web reach
         # 141); the format string merely picks among what's offered.
         quality = (arg.get("quality") or "fast").lower()
         # Try several client sets in order. YouTube rotates which clients work
@@ -612,18 +612,18 @@ def handle(cmd, arg, ytm):
             # sets — the one that works varies by account/region/day.
             client_sets = [
                 {"player_client": ["tv", "web"], "remote_components": ["ejs:github"]},
-                {"player_client": ["tv_embedded", "mweb"], "remote_components": ["ejs:github"]},
+                {"player_client": ["mweb"], "remote_components": ["ejs:github"]},
                 {"player_client": ["web_safari"]},
             ]
         else:
-            # Fast tier: only try ONE client set. The old code tried 3 sets
-            # (tv_embedded, web_embedded, mweb) which meant a DRM-protected
-            # video blocked the sidecar for 3×5=15s. One set is enough for
+            # Fast tier: only try ONE client set. The old code tried 3 sets,
+            # which meant a DRM-protected video blocked the sidecar for
+            # 3×5=15s. One set is enough for
             # pre-resolve (cache warming); if it fails, the play path will
             # retry. This keeps home_suggestions and other quick requests
             # from waiting behind a stuck resolve.
             client_sets = [
-                {"player_client": ["tv_embedded", "mweb"], "remote_components": ["ejs:github"]},
+                {"player_client": ["mweb"], "remote_components": ["ejs:github"]},
             ]
         authed = False
         cookiefile = None
@@ -950,6 +950,7 @@ def handle(cmd, arg, ytm):
 def main():
     have = _have_deps()
     ytm = None
+    init_error = None
     # Eagerly persist the browser cookies to the configured file (if any) so
     # the next app launch is prompt-free. This reads the browser jar ONCE
     # (the single Keychain prompt) and writes the decrypted cookies.txt to
@@ -977,8 +978,9 @@ def main():
                 )
             else:
                 msg = f"ytmusicapi init: {e}"
-            print(json.dumps({"ok": False, "error": msg}), flush=True)
-            have = False
+            # Sent as the reply to requests that need ytm, never on its own:
+            # Rust pairs replies by order, so an extra line would shift them all.
+            init_error = msg
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -1040,14 +1042,17 @@ def main():
             print(json.dumps({"ok": False, "error": "ytmusicapi/yt-dlp not installed; run :yt setup"}),
                   flush=True)
             continue
+        # resolve_url uses yt-dlp only, so it works without ytm.
+        if init_error and cmd != "resolve_url":
+            print(json.dumps({"ok": False, "error": init_error}), flush=True)
+            continue
         # Only resolve_url is slow (yt-dlp retries across multiple client sets
         # for DRM-protected videos, 10-30s). The first cold-start resolve also
         # downloads the EJS nsig solver (~10-15s) — a 5s timeout was too tight
         # and caused false "timed out" errors on the first play from
         # Explore/Charts. 30s gives the cold-start case room while still
-        # bounding a genuinely stuck resolve. The fast tier (tv_embedded, no
-        # nsig solver) usually finishes in 1-2s, so the user rarely waits
-        # the full 30s.
+        # bounding a genuinely stuck resolve. The fast tier (mweb)
+        # usually finishes in 3-4s, so the user rarely waits the full 30s.
         if cmd == "resolve_url":
             try:
                 import threading
