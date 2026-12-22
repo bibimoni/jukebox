@@ -1,7 +1,7 @@
 name: ci
 
 # CI gate: format, lint, tests, and bats on every push to main and every
-# pull request. Mirrors the release build matrix (ubuntu-22.04 + macos-14)
+# pull request. Mirrors the release build matrix (ubuntu-22.04 + macos-15)
 # so platform-specific code paths (coreaudio-sys on macOS, libc on Unix,
 # libasound2 on Linux) are all exercised. Action versions and the cargo
 # cache layout are kept in sync with release.yml.
@@ -57,7 +57,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
-          - os: macos-14
+          - os: macos-15
     steps:
       - uses: actions/checkout@v5
 
@@ -96,7 +96,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
-          - os: macos-14
+          - os: macos-15
     steps:
       - uses: actions/checkout@v5
 
@@ -133,7 +133,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
-          - os: macos-14
+          - os: macos-15
     steps:
       - uses: actions/checkout@v5
 
@@ -167,7 +167,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-22.04
-          - os: macos-14
+          - os: macos-15
     steps:
       - uses: actions/checkout@v5
 
