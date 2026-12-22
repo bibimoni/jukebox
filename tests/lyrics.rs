@@ -619,3 +619,31 @@ fn lyrics_cache_invalidates_on_track_change() {
         matches!(app.overlay, Some(Overlay::Lyrics { content: None, ref track_id, .. }) if track_id == "new")
     );
 }
+
+#[test]
+fn lyrics_error_does_not_mark_youtube_offline() {
+    let mut session = fake_lyrics_session();
+    session.pending_errors.push((
+        jukebox::yt::session::ErrorScope::Lyrics,
+        "lyrics fetch failed: HTTP 400".into(),
+    ));
+    let mut app = empty_app();
+    app.yt_session = Some(session);
+    app.yt_state = jukebox::yt::state::YtState::Ready;
+    app.overlay = Some(Overlay::Lyrics {
+        content: None,
+        state: LyricsState::Loading,
+        scroll: 0,
+        track_id: "v".into(),
+        gen: app.lyrics_gen,
+    });
+    app.on_tick();
+    assert_eq!(app.yt_state, jukebox::yt::state::YtState::Ready);
+    assert!(matches!(
+        app.overlay,
+        Some(Overlay::Lyrics {
+            state: LyricsState::Error(_),
+            ..
+        })
+    ));
+}
