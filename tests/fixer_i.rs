@@ -49,6 +49,9 @@ fn one_track_cat() -> (tempfile::TempDir, Catalog) {
     (d, Catalog::load(&p).unwrap())
 }
 
+/// Held by tests that set `NO_COLOR`, which is shared by the whole process.
+static NO_COLOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn isolate_xdg() -> std::path::PathBuf {
     let d = std::env::temp_dir().join(format!(
         "jk-fixi-{}-{}",
@@ -224,6 +227,7 @@ fn rc15_def1_help_end_shows_content_not_blank() {
 /// List+highlight_style, avoiding the stray reset.
 #[test]
 fn rc15_def2_no_color_artists_selection_has_reversed_modifier() {
+    let _lock = NO_COLOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _xdg = isolate_xdg();
     let (_d, cat) = one_track_cat();
     let mut app = App::new(cat, Box::new(StubPlayer::default()), None, None);
@@ -270,6 +274,7 @@ fn rc15_def2_no_color_artists_selection_has_reversed_modifier() {
 /// if reverse video fails.
 #[test]
 fn rc15_def2_no_color_artists_selection_has_marker_glyph() {
+    let _lock = NO_COLOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _xdg = isolate_xdg();
     let (_d, cat) = one_track_cat();
     let mut app = App::new(cat, Box::new(StubPlayer::default()), None, None);

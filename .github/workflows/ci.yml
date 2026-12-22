@@ -123,7 +123,7 @@ jobs:
             cargo-build-${{ matrix.os }}-
 
       - name: cargo test
-        run: cargo test --all-features
+        run: cargo test --all-features --no-fail-fast
 
   bats:
     name: bats (${{ matrix.os }})
