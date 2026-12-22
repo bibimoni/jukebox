@@ -51,15 +51,15 @@ jobs:
       matrix:
         include:
           # macOS aarch64 — native on an M-series runner.
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             artifact: jukebox-aarch64-apple-darwin
-          # macOS x86_64 — cross-compiled on an M-series runner (macos-14).
+          # macOS x86_64 — cross-compiled on an M-series runner (macos-15).
           # The macos-13 Intel runners are being deprecated by GitHub and have
           # long provisioning queues; cross-compiling from arm with the
           # x86_64-apple-darwin target produces a correct x86_64 binary and
           # starts immediately instead of waiting on Intel capacity.
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             artifact: jukebox-x86_64-apple-darwin
           # Linux

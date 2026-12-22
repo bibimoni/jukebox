@@ -278,8 +278,8 @@ mod tests {
 
         // Fill all 5 custom slots → None.
         let mut wins = Windows::default();
-        for i in FIRST_CUSTOM_SLOT..MAX_WINDOWS {
-            wins.slots[i] = Some(Window::new_custom(format!("custom-{i}")));
+        for (i, slot) in wins.slots.iter_mut().enumerate().skip(FIRST_CUSTOM_SLOT) {
+            *slot = Some(Window::new_custom(format!("custom-{i}")));
         }
         assert_eq!(wins.next_empty_custom_slot(), None);
     }
@@ -308,8 +308,8 @@ mod tests {
 
         // Fill all 5 custom slots → full.
         let mut wins = Windows::default();
-        for i in FIRST_CUSTOM_SLOT..MAX_WINDOWS {
-            wins.slots[i] = Some(Window::new_custom(format!("custom-{i}")));
+        for (i, slot) in wins.slots.iter_mut().enumerate().skip(FIRST_CUSTOM_SLOT) {
+            *slot = Some(Window::new_custom(format!("custom-{i}")));
         }
         assert!(wins.customs_full());
     }

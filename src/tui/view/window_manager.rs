@@ -15,7 +15,6 @@ use ratatui::{
 
 use crate::tui::app::App;
 use crate::tui::view::theme::{h_line, is_ascii, Theme, ASCII_BORDER_SET};
-use crate::tui::window::MAX_WINDOWS;
 
 /// Render the window-manager overlay. Reads `app.overlay` (the
 /// `WindowManager` variant) for cursor / editing_label / pending_move, and
@@ -61,11 +60,11 @@ pub fn render(f: &mut Frame, area: Rect, app: &App) {
 
     let col_w = inner.width as usize;
     let mut lines: Vec<Line> = Vec::new();
-    for slot in 0..MAX_WINDOWS {
+    for (slot, window) in app.windows.slots.iter().enumerate() {
         let is_cursor = slot == cursor;
         let prefix = if is_cursor { "> " } else { "  " };
         let slot_num = format!("{}{}:", prefix, slot + 1);
-        match &app.windows.slots[slot] {
+        match window {
             Some(w) => {
                 let label_display = match (&editing_label, is_cursor) {
                     (Some(buf), true) => format!("{}_", buf),
