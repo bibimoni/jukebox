@@ -362,6 +362,29 @@ fn def020_compact_yt_badge_visible_in_local_view_ready() {
 }
 
 #[test]
+fn def020_ready_with_yt_error_does_not_show_ok_badge() {
+    let _xdg = isolate_xdg();
+    let (_d, cat) = one_track_cat();
+    let mut app = App::new(cat, Box::new(StubPlayer::default()), None, None);
+    app.view = View::Youtube;
+    app.yt_state = YtState::Ready;
+    app.yt_error = Some("YouTube returned no playable audio for this video".into());
+    let buf = rendered(&mut app, 100, 30);
+    assert!(
+        buf.contains("[Y err]"),
+        "footer must not claim [Y ok] while a track error is shown: got\n{buf}"
+    );
+    assert!(
+        !buf.contains("[Y ok]"),
+        "Ready + yt_error must not render [Y ok]: got\n{buf}"
+    );
+    assert!(
+        buf.contains("[ERR]"),
+        "error detail must stay visible: got\n{buf}"
+    );
+}
+
+#[test]
 fn def020_compact_yt_badge_visible_in_local_view_unconfigured() {
     let _xdg = isolate_xdg();
     let (_d, cat) = one_track_cat();
