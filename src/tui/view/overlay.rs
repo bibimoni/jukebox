@@ -43,6 +43,22 @@ pub fn render(f: &mut Frame, area: Rect, app: &mut App) {
     let Some(overlay) = app.overlay.clone() else {
         return;
     };
+    // The YouTube view renders Search/Home/Discover/Radio IN-PANE on their
+    // matching tab (see yt_view). Skip the popup paint in that case so the
+    // same state doesn't get two different layouts.
+    if app.view == crate::tui::app::View::Youtube {
+        use crate::tui::app::YtTab;
+        let in_pane = matches!(
+            (&overlay, app.yt_view.tab),
+            (Overlay::Search { .. }, YtTab::Search)
+                | (Overlay::Home { .. }, YtTab::Home)
+                | (Overlay::Discover { .. }, YtTab::Discover)
+                | (Overlay::Radio { .. }, YtTab::Radio)
+        );
+        if in_pane {
+            return;
+        }
+    }
     match overlay {
         Overlay::Search {
             input,
@@ -1124,7 +1140,7 @@ fn render_lyrics_overlay(
 
     // Use the layout-owned responsive boundary. Wide (>24 row), compact
     // (24-row), and narrow terminals reserve different chrome heights.
-    let content_rect = crate::tui::view::layout::overlay_content_area(area);
+    let content_rect = crate::tui::view::layout::overlay_content_area_for(app, area);
     f.render_widget(Clear, content_rect);
     // Dim backdrop on the content area only — the player bar below is left
     // untouched (it has its own opaque styling).
@@ -1183,7 +1199,7 @@ fn render_lyrics_overlay(
     // or non-Available states, no highlighting.
     let active_idx = match state {
         LyricsState::Available(true) => content.and_then(|lyrics| {
-            let pos = app.player.position().unwrap_or(0.0);
+            let pos = app.effective_position().unwrap_or(0.0);
             // Find the last line whose time <= pos. Lines with time=None
             // (plain spacers in a synced file) are never active.
             lyrics
@@ -1339,7 +1355,22 @@ fn render_lyrics_overlay(
     // Error / Idle).
     let chunks = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
 
-    let para = Paragraph::new(lines).scroll((scroll, 0));
+    // Auto-follow: when the user hasn't manually scrolled, keep the active
+    // synced line visible (~2 rows from the top) so the highlight never
+    // drifts offscreen as the track advances. Manual scroll keeps the stored
+    // `scroll` offset. Clamp to the last full page.
+    let body_h = chunks[0].height as usize;
+    let max_scroll = lines.len().saturating_sub(body_h.max(1));
+    let effective_scroll = if !app.lyrics_manual_scroll {
+        match active_idx {
+            Some(idx) => idx.saturating_sub(2).min(max_scroll).min(u16::MAX as usize) as u16,
+            None => scroll,
+        }
+    } else {
+        scroll
+    };
+
+    let para = Paragraph::new(lines).scroll((effective_scroll, 0));
     f.render_widget(para, chunks[0]);
 
     // Persistent footer hint — dim + centered so it reads as chrome, not
@@ -1367,7 +1398,8 @@ fn render_lyrics_overlay(
         f.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight),
             chunks[0],
-            &mut ratatui::widgets::ScrollbarState::new(total as usize).position(scroll as usize),
+            &mut ratatui::widgets::ScrollbarState::new(total as usize)
+                .position(effective_scroll as usize),
         );
     }
 }

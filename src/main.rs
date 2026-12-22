@@ -176,6 +176,7 @@ fn main() -> anyhow::Result<()> {
                 app.last_played_context_ids = layout.last_played_context_ids.clone();
                 app.last_played_context_tracks = layout.last_played_context_tracks.clone();
                 app.last_played_context_key = layout.last_played_context_key.clone();
+                app.last_played_context_json = layout.last_played_context_json.clone();
                 // Populate the session's track_cache from the persisted
                 // context tracks so the Queue view + now-playing bar show
                 // real titles immediately — no need to wait for
@@ -409,6 +410,7 @@ fn main() -> anyhow::Result<()> {
                 last_played_context_ids: &app.last_played_context_ids,
                 last_played_context_tracks: &app.last_played_context_tracks,
                 last_played_context_key: app.last_played_context_key.as_deref(),
+                last_played_context_json: app.last_played_context_json.as_deref(),
                 last_cursor_artist: app.cursors.artist,
                 last_cursor_album: app.cursors.album,
                 last_cursor_track: app.cursors.track,

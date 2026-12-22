@@ -38,6 +38,7 @@ fn layout_round_trips() {
             last_played_context_ids: &[],
             last_played_context_tracks: &[],
             last_played_context_key: None,
+            last_played_context_json: None,
             last_cursor_artist: 3,
             last_cursor_album: 1,
             last_cursor_track: 2,

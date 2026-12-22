@@ -96,6 +96,51 @@ pub fn player_bar_area(area: Rect) -> Option<Rect> {
     ))
 }
 
+/// Like [`player_bar_area`] but honors the big player bar mode (`P`) for the
+/// given `app`. Mouse input and overlay rendering use this so the big bar's
+/// click rects and the area covered by overlays match what [`draw`] actually
+/// painted.
+pub fn player_bar_area_for(app: &App, area: Rect) -> Option<Rect> {
+    if area.width < NARROW_MIN_WIDTH || area.height < NARROW_MIN_HEIGHT {
+        return None;
+    }
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        return Some(Rect::new(
+            area.x,
+            area.bottom().saturating_sub(FOOTER_HEIGHT_NARROW + 1),
+            area.width,
+            1,
+        ));
+    }
+    let compact = area.height <= MIN_HEIGHT;
+    let footer_h = if compact {
+        FOOTER_HEIGHT_NARROW
+    } else {
+        FOOTER_HEIGHT_WIDE
+    };
+    if compact {
+        return Some(Rect::new(
+            area.x,
+            area.bottom().saturating_sub(footer_h + 1),
+            area.width,
+            1,
+        ));
+    }
+    let big_mode = app.player_bar_state.effective_mode(area.width, area.height)
+        == player_bar_big::PlayerBarMode::Big;
+    let bar_h = if big_mode {
+        player_bar_big::BIG_BAR_HEIGHT
+    } else {
+        PLAYER_BAR_HEIGHT
+    };
+    Some(Rect::new(
+        area.x,
+        area.bottom().saturating_sub(footer_h + bar_h),
+        area.width,
+        bar_h,
+    ))
+}
+
 /// Main content bounds above the responsive player/footer chrome.
 pub fn overlay_content_area(area: Rect) -> Rect {
     let separator_h = if area.width >= MIN_WIDTH && area.height >= MIN_HEIGHT && area.width >= 90 {
@@ -104,6 +149,20 @@ pub fn overlay_content_area(area: Rect) -> Rect {
         0
     };
     let height = player_bar_area(area)
+        .map(|bar| bar.y.saturating_sub(area.y).saturating_sub(separator_h))
+        .unwrap_or(area.height);
+    Rect::new(area.x, area.y, area.width, height)
+}
+
+/// Like [`overlay_content_area`] but accounts for the big player bar height
+/// (`P`) so popups never paint over the big bar.
+pub fn overlay_content_area_for(app: &App, area: Rect) -> Rect {
+    let separator_h = if area.width >= MIN_WIDTH && area.height >= MIN_HEIGHT && area.width >= 90 {
+        BAR_SEPARATOR_HEIGHT
+    } else {
+        0
+    };
+    let height = player_bar_area_for(app, area)
         .map(|bar| bar.y.saturating_sub(area.y).saturating_sub(separator_h))
         .unwrap_or(area.height);
     Rect::new(area.x, area.y, area.width, height)

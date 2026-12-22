@@ -22,7 +22,6 @@ use ratatui::{
     Frame,
 };
 
-use crate::catalog::Track;
 use crate::mode::SourceMode;
 use crate::tui::app::App;
 use crate::tui::queue::{ContinueMode, RepeatMode, ShuffleMode};
@@ -138,6 +137,11 @@ fn spinner_glyph(app: &App) -> &'static str {
 /// now-playing slot so a cold-start pick (now_playing still None for the
 /// ~1.3s resolve) doesn't read as `[STOPPED] — nothing playing —`.
 fn is_buffering(app: &App) -> bool {
+    // A user-paused track is PAUSED, not buffering — even while a background
+    // resolve/preload for the next track is in flight (`is_resolving`).
+    if app.pause_started_at.is_some() {
+        return false;
+    }
     app.pending_play.is_some()
         || (app.now_playing.is_some() && !app.player.is_playing() && app.is_resolving())
 }
@@ -320,11 +324,14 @@ pub fn render_compact(f: &mut Frame, area: Rect, app: &App) {
     // RC11-DEF-015: buffering state (cold-miss YouTube pick or loaded-but-
     // not-playing with a resolve in flight) — distinct from stopped/paused.
     let buffering = is_buffering(app);
+    // A paused track must show the pause glyph, never the resolve spinner.
+    let paused = has_track && !playing && !buffering;
+    let show_spinner = buffering || (resolving && !paused);
     // State convention: ▶ = playing, ⏸ = paused, ■ = stopped (Issue 1: the
     // old logic showed ⏸ while playing and ▶ while paused — backwards — and
     // □ for stopped which reads as a stop button. Now the glyph reflects the
     // CURRENT state, matching the [PLAYING]/[PAUSED]/[STOPPED] label.)
-    let state_glyph = if resolving || buffering {
+    let state_glyph = if show_spinner {
         spinner_glyph(app)
     } else if playing {
         play_glyph()
@@ -338,7 +345,7 @@ pub fn render_compact(f: &mut Frame, area: Rect, app: &App) {
     // so it's visually prominent (T2: play-pause-icon-missing — glyph was
     // color-only, now bold+colored = two cues surviving NO_COLOR). Both auto-
     // degrade to Reset under NO_COLOR (theme); bold weight survives mono.
-    let glyph_style = if resolving || buffering {
+    let glyph_style = if show_spinner {
         Style::default()
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD)
@@ -780,11 +787,14 @@ fn build_info_line(app: &App, width: usize) -> Line<'static> {
     // with a resolve in flight is "buffering" — distinct from stopped and
     // paused. The bar shows [BUFFERING] + the spinner + "Buffering [title]…".
     let buffering = is_buffering(app);
+    // A paused track must show the pause glyph, never the resolve spinner.
+    let paused = has_track && !playing && !buffering;
+    let show_spinner = buffering || (resolving && !paused);
     // State convention: ▶ = playing, ⏸ = paused, ■ = stopped (Issue 1: the
     // old logic showed ⏸ while playing and ▶ while paused — backwards — and
     // □ for stopped which reads as a stop button. Now the glyph reflects the
     // CURRENT state, matching the [PLAYING]/[PAUSED]/[STOPPED] label.)
-    let state_glyph = if resolving || buffering {
+    let state_glyph = if show_spinner {
         spinner_glyph(app)
     } else if playing && has_track {
         play_glyph()
@@ -793,7 +803,7 @@ fn build_info_line(app: &App, width: usize) -> Line<'static> {
     } else {
         stop_glyph()
     };
-    let glyph_style = if resolving || buffering {
+    let glyph_style = if show_spinner {
         Style::default()
             .fg(theme.accent)
             .add_modifier(Modifier::BOLD)
@@ -1243,45 +1253,22 @@ fn progress(app: &App) -> (u16, String) {
         return (0, "--:-- / --:--".to_string());
     }
     let dur = app.player.duration();
-    // RC14-DEF-4: decide whether to trust the player's reported position or
-    // use the wall-clock estimate. Prefer the estimate when:
-    //   - the player reports no position (afplay), OR
-    //   - the now-playing track is a hi-res (≥192 kHz) local file (mpv's
-    //     time-pos is erratic for hi-res).
-    let prefer_estimate = app.player.position().is_none() || is_hires_local(app);
-    let pos = if prefer_estimate {
-        app.estimated_position()
-    } else {
-        app.player.position()
-    };
+    // RC14-DEF-4: single effective position (backend position, with the
+    // wall-clock fallback for afplay and hi-res mpv) shared by all UI surfaces.
+    let pos = app.effective_position();
     match (pos, dur) {
         (Some(p), Some(d)) if d > 0.0 => {
             let pct = ((p / d) * 100.0).clamp(0.0, 100.0) as u16;
             (pct, format!("{} / {}", fmt_time(p), fmt_time(d)))
         }
+        // Position known but duration unknown (afplay, streams): show the
+        // moving elapsed time with an unknown total instead of freezing at
+        // `--:-- / --:--`. No percentage fill without a total.
+        (Some(p), _) => (0, format!("{} / --:--", fmt_time(p))),
+        // Duration known but position unknown yet: show the total, no fill.
+        (None, Some(d)) if d > 0.0 => (0, format!("--:-- / {}", fmt_time(d))),
         _ => (0, "--:-- / --:--".to_string()),
     }
-}
-
-/// RC14-DEF-4: true when the now-playing track is a local file with a sample
-/// rate ≥ 192 kHz. mpv's `time-pos` property advances erratically for such
-/// hi-res files (~1/7 real-time on 24/192 FLAC), so the progress bar should
-/// use the wall-clock estimate instead. Remote (YouTube) tracks are never
-/// affected (mpv streams them at 48 kHz).
-fn is_hires_local(app: &App) -> bool {
-    let Some(np) = &app.now_playing else {
-        return false;
-    };
-    if np.is_remote() {
-        return false;
-    }
-    // Local track: look up the catalog entry for its sample rate.
-    let crate::source::TrackSource::Local { track_id } = np else {
-        return false;
-    };
-    app.track_by_id_fast(track_id)
-        .map(|t| t.sample_rate_hz >= 192_000)
-        .unwrap_or(false)
 }
 
 /// Render a `▰▰▰▰▱▱▱▱ 42%` style progress bar into `area`. The filled portion
@@ -1364,13 +1351,6 @@ fn khz(sample_rate_hz: u32) -> String {
     } else {
         format!("{:.1}", sample_rate_hz as f64 / 1000.0)
     }
-}
-
-/// Find the currently-playing [`Track`] by `app.now_playing` id.
-#[allow(dead_code)]
-fn now_playing_track(app: &App) -> Option<&Track> {
-    let id = app.now_playing.as_ref().map(|s| s.id())?;
-    app.track_by_id_fast(id)
 }
 
 #[cfg(test)]

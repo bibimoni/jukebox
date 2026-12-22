@@ -735,6 +735,26 @@ pub fn render_yt_library(f: &mut Frame, area: Rect, app: &mut App) {
         )));
     }
 
+    // Narrow layout (80x24): the Library tab is a single pane, so append a
+    // preview of the selected playlist's tracks below the list (mirrors the
+    // old narrow Library behavior; otherwise tracks are hidden until `l`).
+    if tracks_area.is_none() && area.width < crate::tui::view::layout::MIN_WIDTH {
+        if let Some(selected) = app.yt_lists.get(app.cursors.playlist) {
+            if !selected.track_ids.is_empty() {
+                let inner_w = list_area.width.saturating_sub(2) as usize;
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("Tracks {} {}:", em_dash(), selected.name),
+                    dim,
+                )));
+                let rows = yt_track_rows(app, &selected.track_ids, inner_w, &theme);
+                let visible_h = list_area.height.saturating_sub(2) as usize;
+                let budget = visible_h.saturating_sub(lines.len()).max(1);
+                lines.extend(rows.into_iter().take(budget));
+            }
+        }
+    }
+
     // Scroll-to-cursor: keep the selected row visible when the list is
     // longer than the pane (Paragraph doesn't auto-scroll like List).
     let visible_h = list_area.height.saturating_sub(2) as usize;

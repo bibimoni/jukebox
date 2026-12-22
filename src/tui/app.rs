@@ -655,6 +655,9 @@ pub struct App {
     /// Vertical scroll offset for the `?` Help overlay. The keymap is taller
     /// than a typical popup, so the overlay scrolls with j/k/↑/↓/PgUp/PgDn/g/G.
     pub help_scroll: u16,
+    /// True when the Help overlay was opened from Home (`H` then `?`), so Esc
+    /// can restore Home with its previous cursor instead of closing both.
+    pub help_from_home: bool,
     /// Braille spinner frame index (0..10) for the "a resolve is in flight"
     /// indicator in the player bar. Advanced in `on_tick` only while resolving,
     /// reset to 0 otherwise so the glyph returns to play/pause.
@@ -806,6 +809,11 @@ pub struct App {
     /// `yt_status` to "YT setup OK · venv: …" or `yt_error`), and respawns
     /// the sidecar against the new venv python.
     pub yt_setup_handle: Option<std::thread::JoinHandle<Result<String, String>>>,
+    /// Deferred `:yt auth` request waiting for the background first-time setup
+    /// to finish: `(is_browser, cookies_or_browser_name)`. When the venv is
+    /// missing, auth stores the request here, starts `yt_setup()` on its
+    /// background thread, and `on_tick` resumes the auth once setup lands.
+    pub pending_auth_after_setup: Option<(bool, String)>,
 
     /// User listening profile for recommendations.
     pub reco_profile: crate::reco::profile::UserProfile,
@@ -874,6 +882,9 @@ pub struct App {
     /// for tracks whose metadata wasn't cached before the previous session
     /// ended. `None` when the context was local or a single track.
     pub last_played_context_key: Option<String>,
+    /// JSON descriptor of the last-played context kind (album/artist/playlist/
+    /// youtube/search/queue) so `resume_last` rebuilds the exact Context.
+    pub last_played_context_json: Option<String>,
     /// RC11-DEF-014: a one-shot (track_id, position) captured on launch from
     /// `state.db`. The first successful load of the matching track uses
     /// `load_at(pos)` to resume at the saved position, then clears this.
@@ -1092,6 +1103,7 @@ impl App {
             yt_script: std::path::PathBuf::from("scripts/yt/yt.py"),
             filter: None,
             help_scroll: 0,
+            help_from_home: false,
             spinner_frame: 0,
             playing_premium: false,
             pending_play: None,
@@ -1123,6 +1135,7 @@ impl App {
             pending_radio_seed: None,
             audio_switch_handle: None,
             yt_setup_handle: None,
+            pending_auth_after_setup: None,
             reco_profile: crate::reco::profile::UserProfile::default(),
             reco_events: crate::reco::events::EventLog::new(),
             reco_mixes: Vec::new(),
@@ -1139,6 +1152,7 @@ impl App {
             last_played_context_ids: Vec::new(),
             last_played_context_tracks: Vec::new(),
             last_played_context_key: None,
+            last_played_context_json: None,
             pending_resume: None,
             resume_hint: None,
             toast: None,
@@ -1190,12 +1204,16 @@ impl App {
             .unwrap_or(false)
     }
 
-    /// Title of the next track in the manual queue (for up-next preview).
-    /// Returns None if queue empty.
-    pub fn up_next_title(&self) -> Option<String> {
-        let id = self.transport.manual_queue.first()?;
-        let t = self.track_by_id_fast(id)?;
-        Some(t.title.clone())
+    /// Track ids shown in the Queue view: the manual "play next" queue when
+    /// it has entries, else the current transport context (the currently
+    /// playing album/playlist/search). Shared by the wide and narrow Queue
+    /// renderers and the Queue-view cursor/selection/Enter actions.
+    pub fn queue_view_ids(&self) -> Vec<String> {
+        if !self.transport.manual_queue.is_empty() {
+            self.transport.manual_queue.clone()
+        } else {
+            self.transport_context_ids()
+        }
     }
 
     pub fn now_playing_view(&self) -> Option<NowPlayingView> {
@@ -1287,6 +1305,12 @@ impl App {
         // this, a stale cursors.track from a prior view makes `x` remove
         // a different item than the one the user sees highlighted (DEF-016).
         if self.view == View::Queue {
+            let n_queue = self.queue_view_ids().len();
+            if n_queue == 0 {
+                self.cursors.queue = 0;
+            } else if self.cursors.queue >= n_queue {
+                self.cursors.queue = n_queue - 1;
+            }
             self.cursors.track = self.cursors.queue;
         }
         let n_artists = self.artists.len();
@@ -1353,7 +1377,7 @@ impl App {
                 .get(self.cursors.playlist)
                 .map(|l| l.track_ids.clone())
                 .unwrap_or_default(),
-            View::Queue => self.transport.manual_queue.clone(),
+            View::Queue => self.queue_view_ids(),
         }
     }
 
@@ -1401,6 +1425,18 @@ impl App {
         }
     }
 
+    /// Advance the transport past the current candidate after a dead/skip.
+    /// Returns false when there is nothing left to try (context exhausted,
+    /// repeat off, manual queue empty).
+    fn advance_past_dead(&mut self) -> bool {
+        let r = ClonedResolver {
+            playlists: &self.playlists,
+            manual_queue: self.transport.manual_queue.clone(),
+            yt_lists: &self.yt_lists,
+        };
+        self.transport.next(&r, &self.catalog).is_some()
+    }
+
     /// Begin playback at the current transport cursor, skipping dead tracks
     /// and resolving each id through [`resolve_source`] (Local / YouTube /
     /// Mixed policy). Remote ids that fail to resolve are treated as dead.
@@ -1412,8 +1448,11 @@ impl App {
         if n == 0 {
             return;
         }
-        let start = self.transport.cursor;
-        for _ in 0..n.max(1) {
+        // Try every candidate once (context + manual queue). If none loads,
+        // stop the old track so audio and UI state agree instead of leaving
+        // stale audio playing under a cleared row.
+        let max_tries = n + self.transport.manual_queue.len();
+        for _ in 0..max_tries {
             let r = ClonedResolver {
                 playlists: &self.playlists,
                 manual_queue: self.transport.manual_queue.clone(),
@@ -1421,18 +1460,12 @@ impl App {
             };
             let id = match self.transport.current(&r, &self.catalog) {
                 Some(id) => id,
-                None => return,
+                None => break,
             };
             drop(r);
             if self.dead.contains(&id) {
-                let r = ClonedResolver {
-                    playlists: &self.playlists,
-                    manual_queue: self.transport.manual_queue.clone(),
-                    yt_lists: &self.yt_lists,
-                };
-                let _ = self.transport.next(&r, &self.catalog);
-                if self.transport.cursor == start {
-                    return;
+                if !self.advance_past_dead() {
+                    break;
                 }
                 continue;
             }
@@ -1446,14 +1479,8 @@ impl App {
                         self.dead.insert(id.clone());
                         self.yt_error = Some(format!("file not found: {path:?}"));
                         self.yt_status = Some(format!("file not found: {}", path.display()));
-                        let r = ClonedResolver {
-                            playlists: &self.playlists,
-                            manual_queue: self.transport.manual_queue.clone(),
-                            yt_lists: &self.yt_lists,
-                        };
-                        let _ = self.transport.next(&r, &self.catalog);
-                        if self.transport.cursor == start {
-                            return;
+                        if !self.advance_past_dead() {
+                            break;
                         }
                         continue;
                     }
@@ -1475,6 +1502,7 @@ impl App {
                             });
                             self.note_play_started(&id);
                             self.preload_next_url();
+                            return;
                         }
                         Err(e) => {
                             let msg = format!("playback failed: {e}");
@@ -1482,18 +1510,26 @@ impl App {
                             self.yt_status = Some(msg);
                             self.dead.insert(id.clone());
                             // F2: the player backend (mpv/afplay) kills the old
-                            // child during the failed load, so the previously-
-                            // playing track is stopped. Clear now_playing so the
-                            // UI doesn't show a stale track that's no longer
-                            // playing.
+                            // child during the failed load; clear now_playing
+                            // and let the loop try the next candidate.
                             self.now_playing = None;
+                            if !self.advance_past_dead() {
+                                break;
+                            }
+                            continue;
                         }
                     }
-                    return;
                 }
                 Some(Resolved::Remote { url, fmt, video_id }) => {
                     // Cached URL (fast or premium) → swap in immediately.
                     self.load_remote(url, fmt, video_id);
+                    if self.dead.contains(&id) {
+                        // Stream load failed (load_remote marked it dead); skip.
+                        if !self.advance_past_dead() {
+                            break;
+                        }
+                        continue;
+                    }
                     return;
                 }
                 Some(Resolved::Pending { video_id }) => {
@@ -1510,19 +1546,17 @@ impl App {
                     // cold misses return Pending (handled above), NOT None, so
                     // they aren't dead-marked.
                     self.dead.insert(id.clone());
-                    let r = ClonedResolver {
-                        playlists: &self.playlists,
-                        manual_queue: self.transport.manual_queue.clone(),
-                        yt_lists: &self.yt_lists,
-                    };
-                    let _ = self.transport.next(&r, &self.catalog);
-                    if self.transport.cursor == start {
-                        return;
+                    if !self.advance_past_dead() {
+                        break;
                     }
                     continue;
                 }
             }
         }
+        // No candidate loaded: stop any old track still playing so the UI
+        // (`now_playing = None`) matches the audio.
+        self.player.stop().ok();
+        self.now_playing = None;
     }
 
     /// Resolve an opaque id to a playable source under the active mode:
@@ -1708,6 +1742,7 @@ impl App {
                             track_id: id.to_string(),
                         });
                         self.note_play_started(id);
+                        self.preload_next_url();
                     }
                     Err(e) => {
                         let msg = format!("playback failed: {e}");
@@ -1769,6 +1804,9 @@ impl App {
             }
             Err(e) => {
                 self.yt_error = Some(format!("stream load failed: {e}"));
+                // Mark the stream dead so `next()`/`prev()` skip it instead of
+                // stopping on a bad URL.
+                self.dead.insert(video_id.clone());
                 // F2: the player backend (mpv/afplay) kills the old child during
                 // the failed load, so the previously-playing track is stopped.
                 // Clear now_playing so the UI doesn't show a stale track.
@@ -1788,7 +1826,15 @@ impl App {
             Some(s) => s,
             None => return,
         };
-        let ctx = self.context_for_current_view(ids);
+        // In Queue view with an empty manual queue the list is the fallback
+        // transport context. Enter must play the selected track inside that
+        // existing context, not switch to an empty Context::Queue.
+        let queue_fallback = self.view == View::Queue && self.transport.manual_queue.is_empty();
+        let ctx = if queue_fallback {
+            None
+        } else {
+            Some(self.context_for_current_view(ids))
+        };
         // A fresh context starts with a clean dead-set: a transient resolve
         // failure earlier (network blip, sidecar hiccup) must not permanently
         // blacklist a track for the whole session. Genuinely-missing local
@@ -1799,17 +1845,19 @@ impl App {
         // `next()` pushed previously, so a switch (e.g. playing a search result
         // then a track from another context) broke `prev` across the switch.
         if let Some(np) = self.now_playing.clone() {
-            self.transport
-                .history
-                .push((np.id().to_string(), self.transport.context.clone()));
+            self.transport.push_history(np.id().to_string());
         }
         let r = ClonedResolver {
             playlists: &self.playlists,
             manual_queue: self.transport.manual_queue.clone(),
             yt_lists: &self.yt_lists,
         };
-        self.transport
-            .switch_context(ctx, Some(&start), &r, &self.catalog);
+        if let Some(ctx) = ctx {
+            self.transport
+                .switch_context(ctx, Some(&start), &r, &self.catalog);
+        } else {
+            self.transport.play_at(&r, &self.catalog, &start);
+        }
         self.start_playback();
     }
 
@@ -2038,13 +2086,82 @@ impl App {
             query: String::new(),
             track_ids: ids,
         };
-        // Mirror `play_selected`: clear the dead-set on a context switch, then
-        // push the current playback to history so a subsequent `prev()` returns.
+        self.play_in_context(ctx, start);
+    }
+
+    /// Serialize a context's kind + identity (ids stay in
+    /// `last_played_context_ids`) so resume can rebuild the exact context.
+    fn encode_context(ctx: &Context) -> String {
+        let v = match ctx {
+            Context::Album { album, artist, .. } => {
+                serde_json::json!({"kind":"album","album":album,"artist":artist})
+            }
+            Context::Artist { artist, .. } => {
+                serde_json::json!({"kind":"artist","artist":artist})
+            }
+            Context::Playlist { name } => {
+                serde_json::json!({"kind":"playlist","name":name})
+            }
+            Context::Youtube { key, name } => {
+                serde_json::json!({"kind":"youtube","key":key,"name":name})
+            }
+            Context::Search { query, .. } => {
+                serde_json::json!({"kind":"search","query":query})
+            }
+            Context::Queue => serde_json::json!({"kind":"queue"}),
+        };
+        v.to_string()
+    }
+
+    /// Rebuild a [`Context`] from the saved descriptor + saved ids.
+    fn decode_context(json: &str, ids: Vec<String>, manual_queue: &[String]) -> Option<Context> {
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        let s = |key: &str| {
+            v.get(key)
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        match v.get("kind")?.as_str()? {
+            "album" => Some(Context::Album {
+                album: s("album"),
+                artist: s("artist"),
+                track_ids: ids,
+            }),
+            "artist" => Some(Context::Artist {
+                artist: s("artist"),
+                track_ids: ids,
+            }),
+            "playlist" => Some(Context::Playlist { name: s("name") }),
+            "youtube" => Some(Context::Youtube {
+                key: s("key"),
+                name: s("name"),
+            }),
+            "search" => Some(Context::Search {
+                query: s("query"),
+                track_ids: ids,
+            }),
+            // Manual queues are not persisted across restarts; if none was
+            // restored, fall back to a Search over the saved ids so resume
+            // still plays the right track.
+            "queue" => Some(if manual_queue.is_empty() && !ids.is_empty() {
+                Context::Search {
+                    query: "queue".into(),
+                    track_ids: ids,
+                }
+            } else {
+                Context::Queue
+            }),
+            _ => None,
+        }
+    }
+
+    /// Shared play-transition path: clear the dead-set, push current playback
+    /// to history for `prev()`, switch the transport context, and start.
+    fn play_in_context(&mut self, ctx: Context, start: &str) {
         self.dead.clear();
         if let Some(np) = self.now_playing.clone() {
-            self.transport
-                .history
-                .push((np.id().to_string(), self.transport.context.clone()));
+            self.transport.push_history(np.id().to_string());
         }
         let r = ClonedResolver {
             playlists: &self.playlists,
@@ -2130,10 +2247,7 @@ impl App {
                             // `c c` (CONT=radio) before `:radio` — undiscoverable.
                             if let Some(vid) = self.reco_radio_next() {
                                 if let Some(np) = self.now_playing.clone() {
-                                    self.transport.history.push((
-                                        np.id().to_string(),
-                                        self.transport.context.clone(),
-                                    ));
+                                    self.transport.push_history(np.id().to_string());
                                 }
                                 let ctx = Context::Search {
                                     query: "reco radio".into(),
@@ -2166,10 +2280,7 @@ impl App {
                                 // holds. Only stop when both fallbacks are empty.
                                 if let Some(vid) = self.reco_radio_next() {
                                     if let Some(np) = self.now_playing.clone() {
-                                        self.transport.history.push((
-                                            np.id().to_string(),
-                                            self.transport.context.clone(),
-                                        ));
+                                        self.transport.push_history(np.id().to_string());
                                     }
                                     let ctx = Context::Search {
                                         query: "reco radio".into(),
@@ -2208,10 +2319,7 @@ impl App {
                             // radio cursor.
                             if let Some(vid) = self.reco_radio_next() {
                                 if let Some(np) = self.now_playing.clone() {
-                                    self.transport.history.push((
-                                        np.id().to_string(),
-                                        self.transport.context.clone(),
-                                    ));
+                                    self.transport.push_history(np.id().to_string());
                                 }
                                 let ctx = Context::Search {
                                     query: "reco radio".into(),
@@ -2241,10 +2349,7 @@ impl App {
                                 // context + start playback immediately (same as the
                                 // old `radio.advance` Some(vid) arm).
                                 if let Some(np) = self.now_playing.clone() {
-                                    self.transport.history.push((
-                                        np.id().to_string(),
-                                        self.transport.context.clone(),
-                                    ));
+                                    self.transport.push_history(np.id().to_string());
                                 }
                                 let ctx = Context::Search {
                                     query: "youtube radio".into(),
@@ -2297,34 +2402,63 @@ impl App {
     }
 
     pub fn prev(&mut self) {
-        let r = ClonedResolver {
-            playlists: &self.playlists,
-            manual_queue: self.transport.manual_queue.clone(),
-            yt_lists: &self.yt_lists,
-        };
-        let Some(id) = self.transport.prev(&r, &self.catalog) else {
-            // No previous track at all — no-op.
-            return;
-        };
-        // RC16-DEF-2: when prev() returns the SAME track (no history → replay
-        // current), reloading via load_track re-opens the player pipe and
-        // surfaces "Broken pipe (os error 32)" — especially when the player
-        // has stopped (mpv child exited, socket dead). Instead:
-        //   - Same track + playing → seek to 0 (restart from beginning).
-        //   - Stopped (now_playing None) → no-op (player is dead, can't load).
-        //   - Genuinely different prev track + playing → load_track as usual.
-        let current_id = self.now_playing.as_ref().map(|s| s.id().to_string());
-        if current_id.as_deref() == Some(id.as_str()) {
-            if self.player.is_playing() {
-                let _ = self.player.seek_to(0.0);
-            }
-            return;
-        }
-        // Don't load into a dead player (stopped → mpv socket closed).
+        // Stopped: no transport mutation (a stopped player has no current
+        // track to go back from — previously prev still popped history).
         if self.now_playing.is_none() {
             return;
         }
-        self.load_track(&id);
+        // RC16-DEF-2: when prev() returns the SAME track (no history → replay
+        // current), reloading via load_track re-opens the player pipe and
+        // surfaces "Broken pipe (os error 32)". Same track → seek to 0.
+        // Genuinely different track → load_track.
+        //
+        // Dead tracks can sit in history (from auto-skip). Strip them before
+        // each pop, and if a live-looking entry fails to load (missing file /
+        // bad stream) loop to the next one so transport.current() never parks
+        // on a dead id while the old audio keeps playing.
+        let max_attempts = self.transport.history.len() + 1;
+        for _ in 0..max_attempts {
+            loop {
+                let last_is_dead = self
+                    .transport
+                    .history
+                    .last()
+                    .is_some_and(|(id, _)| self.dead.contains(id));
+                if !last_is_dead {
+                    break;
+                }
+                self.transport.drop_last_history();
+            }
+            let id = {
+                let r = ClonedResolver {
+                    playlists: &self.playlists,
+                    manual_queue: self.transport.manual_queue.clone(),
+                    yt_lists: &self.yt_lists,
+                };
+                match self.transport.prev(&r, &self.catalog) {
+                    Some(id) => id,
+                    None => return,
+                }
+            };
+            let current_id = self.now_playing.as_ref().map(|s| s.id().to_string());
+            if current_id.as_deref() == Some(id.as_str()) {
+                if self.player.is_playing() {
+                    let _ = self.player.seek_to(0.0);
+                }
+                return;
+            }
+            if self.dead.contains(&id) {
+                continue;
+            }
+            self.load_track(&id);
+            if !self.dead.contains(&id) {
+                return;
+            }
+        }
+        // Every previous candidate failed to load: stop cleanly so audio/UI
+        // don't disagree about what's playing.
+        self.player.stop().ok();
+        self.now_playing = None;
     }
 
     /// Auto-advance when the player reports a natural end-of-track. Records
@@ -2432,26 +2566,22 @@ impl App {
         self.yt_browser.clear();
 
         // Auto-setup: same as apply_yt_browser — if the venv doesn't exist,
-        // run setup automatically so `:yt auth` is self-contained.
+        // run setup automatically so `:yt auth` is self-contained. Run it on
+        // the background thread (via `yt_setup`) so the TUI doesn't freeze
+        // for ~30s; `on_tick` resumes auth when setup lands.
         let venv_py = crate::yt::session::venv_python();
         if !venv_py.exists() {
-            self.yt_status = Some("YT setup: installing deps (one-time)…".into());
-            let reqs = self.yt_script.parent().map(|p| p.join("requirements.txt"));
-            if let Some(reqs) = reqs {
-                match crate::yt::session::run_setup(&reqs) {
-                    Ok(_) => {
-                        self.yt_python = crate::yt::session::venv_python();
-                        self.yt_status = Some("YT setup complete — authenticating…".into());
-                    }
-                    Err(e) => {
-                        self.yt_error = Some(format!(
-                            "setup failed: {e} — run :yt setup manually, then :yt auth"
-                        ));
-                        self.yt_state = crate::yt::state::YtState::Failed;
-                        return;
-                    }
+            self.pending_auth_after_setup = Some((false, cookies));
+            if self.yt_setup_handle.is_none() {
+                self.yt_setup();
+                if self.yt_setup_handle.is_none() {
+                    // Setup could not even start (e.g. missing requirements.txt).
+                    self.pending_auth_after_setup = None;
+                    return;
                 }
             }
+            self.yt_status = Some("YT setup: installing deps (one-time)…".into());
+            return;
         }
 
         if self.yt_session.is_none() {
@@ -2509,28 +2639,21 @@ impl App {
         // Auto-setup: if the venv doesn't exist yet (first-time user), run
         // :yt setup automatically before spawning the sidecar. This lets a
         // new user do everything in ONE command (`:yt auth browser chrome`)
-        // instead of two (`:yt setup` + `:yt auth browser chrome`). The venv
-        // install is ~30s one-time; subsequent `:yt auth browser` calls skip
-        // this because the venv already exists.
+        // instead of two. Run setup on the background thread so the TUI stays
+        // responsive; `on_tick` resumes the browser auth once it finishes.
         let venv_py = crate::yt::session::venv_python();
         if !venv_py.exists() {
-            self.yt_status = Some("YT setup: installing deps (one-time)…".into());
-            let reqs = self.yt_script.parent().map(|p| p.join("requirements.txt"));
-            if let Some(reqs) = reqs {
-                match crate::yt::session::run_setup(&reqs) {
-                    Ok(_) => {
-                        self.yt_python = crate::yt::session::venv_python();
-                        self.yt_status = Some("YT setup complete — authenticating…".into());
-                    }
-                    Err(e) => {
-                        self.yt_error = Some(format!(
-                            "setup failed: {e} — run :yt setup manually, then :yt auth browser {browser}"
-                        ));
-                        self.yt_state = crate::yt::state::YtState::Failed;
-                        return;
-                    }
+            self.pending_auth_after_setup = Some((true, browser.clone()));
+            if self.yt_setup_handle.is_none() {
+                self.yt_setup();
+                if self.yt_setup_handle.is_none() {
+                    // Setup could not even start (e.g. missing requirements.txt).
+                    self.pending_auth_after_setup = None;
+                    return;
                 }
             }
+            self.yt_status = Some("YT setup: installing deps (one-time)…".into());
+            return;
         }
 
         if self.yt_session.is_none() {
@@ -2687,10 +2810,29 @@ impl App {
                                 }
                             }
                         }
+                        // Resume a deferred `:yt auth` / `:yt auth browser` now
+                        // that the venv exists. Guard against a setup thread
+                        // that reported Ok without producing the venv python.
+                        if let Some((is_browser, credential)) = self.pending_auth_after_setup.take()
+                        {
+                            if crate::yt::session::venv_python().exists() {
+                                if is_browser {
+                                    self.apply_yt_browser(credential);
+                                } else {
+                                    self.apply_yt_auth(credential);
+                                }
+                            } else {
+                                self.yt_error = Some(
+                                    "setup finished but venv python is missing — run :yt setup"
+                                        .into(),
+                                );
+                            }
+                        }
                     }
                     Err(e) => {
                         self.yt_error = Some(format!("setup failed: {e}"));
                         self.yt_status = None;
+                        self.pending_auth_after_setup = None;
                     }
                 }
             }
@@ -2760,7 +2902,7 @@ impl App {
             let id = np.id().to_string();
             let already_fired = self.threshold_fired_for.as_deref() == Some(id.as_str());
             if !already_fired {
-                let pos = self.player.position().unwrap_or(0.0);
+                let pos = self.effective_position().unwrap_or(0.0);
                 let dur = self.player.duration().unwrap_or(0.0);
                 let crossed = pos >= 30.0 || (dur > 0.0 && pos >= dur * 0.5);
                 if crossed {
@@ -3791,9 +3933,7 @@ impl App {
         // the tick after the response lands, not in the input handler.
         if let Some(vid) = pending_radio_start {
             if let Some(np) = self.now_playing.clone() {
-                self.transport
-                    .history
-                    .push((np.id().to_string(), self.transport.context.clone()));
+                self.transport.push_history(np.id().to_string());
             }
             let ctx = Context::Search {
                 query: "youtube radio".into(),
@@ -3908,7 +4048,7 @@ impl App {
         // on afplay, which can't seek anyway). Cap at the duration so a
         // paused-at-end state doesn't save a position past the track.
         if let Some(np) = self.now_playing.as_ref() {
-            if let Some(pos) = self.player.position() {
+            if let Some(pos) = self.effective_position() {
                 let dur = self.player.duration().unwrap_or(f64::INFINITY);
                 if pos < dur {
                     self.last_played_track_id = Some(np.id().to_string());
@@ -4325,7 +4465,7 @@ impl App {
     /// Artists (col 2) where there's no jump target — only the list columns are
     /// filterable, so an accidental `f` elsewhere doesn't open a dead filter.
     pub fn toggle_filter(&mut self) {
-        if self.view == View::Queue {
+        if !matches!(self.view, View::Artists | View::Playlists) || self.focus_col != 0 {
             return;
         }
         match &self.filter {
@@ -4851,9 +4991,7 @@ impl App {
         // A context switch is a play transition: push current to history so
         // `prev` can pop back to the track that just finished.
         if let Some(np) = self.now_playing.clone() {
-            self.transport
-                .history
-                .push((np.id().to_string(), self.transport.context.clone()));
+            self.transport.push_history(np.id().to_string());
         }
         let ctx = Context::Album {
             album: next.title.clone(),
@@ -4881,9 +5019,7 @@ impl App {
         // auto-advance with the recommendation engine's candidate pool.
         if let Some(id) = self.reco_radio_next() {
             if let Some(np) = self.now_playing.clone() {
-                self.transport
-                    .history
-                    .push((np.id().to_string(), self.transport.context.clone()));
+                self.transport.push_history(np.id().to_string());
             }
             let ctx = Context::Search {
                 query: "reco radio".into(),
@@ -4903,9 +5039,7 @@ impl App {
         // starting on the same track (see below).
         let just_played = self.now_playing.clone().map(|s| s.id().to_string());
         if let Some(np) = self.now_playing.clone() {
-            self.transport
-                .history
-                .push((np.id().to_string(), self.transport.context.clone()));
+            self.transport.push_history(np.id().to_string());
         }
         let all_ids: Vec<String> = self.catalog.tracks.iter().map(|t| t.id.clone()).collect();
         let ctx = Context::Search {
@@ -5154,7 +5288,10 @@ impl App {
     /// silently miss.
     pub fn selected_track_id(&mut self) -> Option<String> {
         self.clamp_cursors();
-        let ids = self.current_context_ids();
+        let ids = match self.view {
+            View::Queue => self.queue_view_ids(),
+            _ => self.current_context_ids(),
+        };
         if ids.is_empty() {
             return None;
         }
@@ -5224,13 +5361,49 @@ impl App {
         } else {
             self.last_played_context_ids.clone()
         };
+        // Rebuild the exact saved context kind (album/artist/playlist/youtube/
+        // search/queue) instead of always degrading to Context::Search, so
+        // CONT=NextAlbum and playlist/YouTube continuation still work.
+        let mut ctx = self
+            .last_played_context_json
+            .as_deref()
+            .and_then(|j| {
+                Self::decode_context(j, context_ids.clone(), &self.transport.manual_queue)
+            })
+            .unwrap_or_else(|| Context::Search {
+                query: String::new(),
+                track_ids: context_ids.clone(),
+            });
+        // Playlist/YouTube contexts resolve live; if their data isn't loaded
+        // yet (e.g. a YT refresh still in flight) fall back to the saved ids
+        // so resume still plays the right track instead of an empty context.
+        let unresolved = match &ctx {
+            Context::Playlist { name } => self
+                .playlists
+                .iter()
+                .find(|p| &p.name == name)
+                .is_none_or(|p| p.track_ids.is_empty()),
+            Context::Youtube { key, .. } => self
+                .yt_lists
+                .iter()
+                .find(|l| &l.id == key)
+                .is_none_or(|l| l.track_ids.is_empty()),
+            _ => false,
+        };
+        if unresolved && !context_ids.is_empty() {
+            let query = ctx.label();
+            ctx = Context::Search {
+                query,
+                track_ids: context_ids,
+            };
+        }
         // Set continue mode to YouTube for YouTube tracks so `>` uses
         // YouTube radio (not local catalog fallback).
         let is_yt_track = self.track_by_id_fast(&id).is_none();
         if is_yt_track {
             self.transport.continue_mode = ContinueMode::YouTube;
         }
-        self.play_in_context_ids(context_ids, &id);
+        self.play_in_context(ctx, &id);
     }
 
     /// `x` (Queue view) — remove the track under the cursor from the manual
@@ -5568,9 +5741,7 @@ impl App {
     /// gets the next track from the session directly and calls this method.
     pub fn play_radio_track(&mut self, track_id: &str) {
         if let Some(np) = self.now_playing.clone() {
-            self.transport
-                .history
-                .push((np.id().to_string(), self.transport.context.clone()));
+            self.transport.push_history(np.id().to_string());
         }
         let ctx = Context::Search {
             query: "reco radio".into(),
@@ -6024,10 +6195,11 @@ impl App {
     /// load_track Local Ok, load_remote Ok).
     fn note_play_started(&mut self, track_id: &str) {
         self.play_started_at = Some(std::time::Instant::now());
-        // RC14-DEF-4: reset pause + start-offset tracking for the new track.
+        // RC14-DEF-4: reset pause tracking for the new track. The start
+        // offset is set by `load_with_resume` (0.0 for a fresh load, or the
+        // resume position for a `load_at`), so don't clobber it here.
         self.pause_started_at = None;
         self.accumulated_paused = std::time::Duration::ZERO;
-        self.play_start_offset = 0.0;
         // New track → threshold not yet fired for it.
         self.threshold_fired_for = None;
         self.record_listen_event(track_id, "track_started");
@@ -6053,6 +6225,7 @@ impl App {
             crate::tui::context::Context::Youtube { key, .. } => Some(key.clone()),
             _ => None,
         };
+        self.last_played_context_json = Some(Self::encode_context(&self.transport.context));
     }
 
     /// Rebuild `last_played_context_tracks` from the current context ids +
@@ -6132,14 +6305,92 @@ impl App {
     /// afplay returns `None` always, and mpv reports erratic `time-pos` for
     /// hi-res (192 kHz) files (~1/7 real-time). Returns `None` when no track
     /// is playing or `play_started_at` is unset.
+    /// Re-anchor the wall-clock position estimate at `pos` seconds. Keeps
+    /// the current paused state: a paused track stays paused at `pos` and
+    /// its pause clock restarts from now.
+    fn reset_position_clock(&mut self, pos: f64) {
+        let now = std::time::Instant::now();
+        self.play_started_at = Some(now);
+        self.play_start_offset = pos.max(0.0);
+        self.accumulated_paused = std::time::Duration::ZERO;
+        if self.pause_started_at.is_some() {
+            self.pause_started_at = Some(now);
+        }
+    }
+
+    /// Seek relative to the effective position (`,` / `.` keys). Applies the
+    /// backend seek and re-anchors the wall-clock estimate so
+    /// `effective_position()` reflects the new position immediately (needed
+    /// for hi-res tracks where raw mpv time-pos is ignored).
+    pub fn seek_by(&mut self, delta: f64) {
+        let cur = self
+            .effective_position()
+            .or_else(|| self.player.position())
+            .unwrap_or(0.0);
+        let mut target = (cur + delta).max(0.0);
+        if let Some(d) = self.player.duration() {
+            if d > 0.0 {
+                target = target.min(d);
+            }
+        }
+        if self.player.seek(delta).is_ok() && self.now_playing.is_some() {
+            self.reset_position_clock(target);
+        }
+    }
+
+    /// Seek to an absolute position (progress-bar click). Applies the
+    /// backend seek and re-anchors the wall-clock estimate so
+    /// `effective_position()` matches the seek target.
+    pub fn seek_to(&mut self, pos: f64) {
+        let cur = self
+            .effective_position()
+            .or_else(|| self.player.position())
+            .unwrap_or(0.0);
+        let mut target = pos.max(0.0);
+        if let Some(d) = self.player.duration() {
+            if d > 0.0 {
+                target = target.min(d);
+            }
+        }
+        if self.player.seek(target - cur).is_ok() && self.now_playing.is_some() {
+            self.reset_position_clock(target);
+        }
+    }
+
     pub fn estimated_position(&self) -> Option<f64> {
         let start = self.play_started_at?;
-        let mut elapsed = start.elapsed();
+        // Sample one clock instant for both intervals. Calling `elapsed()` on
+        // two different Instants a few instructions apart lets the pause
+        // subtraction overshoot the start measurement by nanoseconds, making
+        // an exact-boundary position drift backwards (e.g. 11.99999s).
+        let now = std::time::Instant::now();
+        let mut elapsed = now.saturating_duration_since(start);
         elapsed = elapsed.saturating_sub(self.accumulated_paused);
         if let Some(p) = self.pause_started_at {
-            elapsed = elapsed.saturating_sub(p.elapsed());
+            elapsed = elapsed.saturating_sub(now.saturating_duration_since(p));
         }
         Some(self.play_start_offset + elapsed.as_secs_f64().max(0.0))
+    }
+
+    /// Effective playback position: the same rule the mini player bar uses.
+    /// `None` when stopped. Prefer the wall-clock estimate when the backend
+    /// reports no position (afplay) or for hi-res (≥192 kHz) local files
+    /// (mpv reports erratic time-pos); otherwise trust the player. Shared by
+    /// threshold detection, last-played save, lyrics, and the views.
+    pub fn effective_position(&self) -> Option<f64> {
+        let np = self.now_playing.as_ref()?;
+        let raw = self.player.position();
+        let is_hires_local = match np {
+            crate::source::TrackSource::Local { track_id } => self
+                .track_by_id_fast(track_id)
+                .is_some_and(|t| t.sample_rate_hz >= 192_000),
+            _ => false,
+        };
+        if raw.is_none() || is_hires_local {
+            self.estimated_position()
+        } else {
+            raw
+        }
     }
 
     /// RC11-DEF-014: load `path` into the player, resuming at the saved
@@ -6161,7 +6412,12 @@ impl App {
                 self.set_play_start_offset(pos);
                 self.player.load_at(path, pos)
             }
-            None => self.player.load(path),
+            None => {
+                // Fresh load starts at 0 — clear any offset left by a prior
+                // track's seek/resume.
+                self.set_play_start_offset(0.0);
+                self.player.load(path)
+            }
         }
     }
 
