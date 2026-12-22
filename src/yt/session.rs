@@ -1570,6 +1570,12 @@ impl Session {
         Ok(())
     }
 
+    /// Drop the cached stream URLs for `video_id` after one failed to play, so
+    /// the next try resolves a new one.
+    pub fn forget_url(&mut self, video_id: &str) {
+        self.url_cache.retain(|c| c.video_id != video_id);
+    }
+
     /// True if a fast URL is cached for `video_id` (helper for `send_resolve`'s
     /// skip-if-cached guard, which must check the fast slot specifically —
     /// `url_for` would also return premium, masking a missing fast URL).

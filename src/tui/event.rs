@@ -467,6 +467,8 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
         // Auto-advance when the player reports a natural end-of-track.
         if app.player.track_ended() {
             app.on_track_ended();
+        } else if let Some(reason) = app.player.take_error() {
+            app.on_track_failed(&reason);
         }
 
         // Per-tick housekeeping: drain async sidecar responses (Y-view refresh,

@@ -593,6 +593,9 @@ pub enum DiscoverItem {
     },
 }
 
+/// Failed tracks in a row before playback stops instead of trying the next one.
+const MAX_FAILED_IN_A_ROW: u32 = 3;
+
 /// The central TUI state struct.
 pub struct App {
     pub catalog: Catalog,
@@ -910,6 +913,8 @@ pub struct App {
     /// checks this to avoid recording a "skipped" event for a track that
     /// actually completed — `on_track_ended` records "completed" first.
     pub last_natural_end: Option<String>,
+    /// Tracks that failed to play since one last finished (`on_track_failed`).
+    pub failed_in_a_row: u32,
     /// When true, `record_listen_event` also persists each event to
     /// `state.db` (DEF-034) so listening history survives restarts. Default
     /// false so tests (which construct `App` without a DB) don't touch the
@@ -1318,6 +1323,7 @@ impl App {
             play_start_offset: 0.0,
             threshold_fired_for: None,
             last_natural_end: None,
+            failed_in_a_row: 0,
             persist_events: false,
             last_played_track_id: None,
             last_played_position: 0.0,
@@ -2669,11 +2675,45 @@ impl App {
         self.now_playing = None;
     }
 
+    /// The current track failed to play: show why and try the next one, but stop
+    /// after `MAX_FAILED_IN_A_ROW`, when the cause is probably not the tracks.
+    pub fn on_track_failed(&mut self, reason: &str) {
+        let Some(np) = self.now_playing.take() else {
+            return;
+        };
+        let id = np.id().to_string();
+        let title = self
+            .track_by_id(&id)
+            .map(|t| t.title.clone())
+            .or_else(|| {
+                let session = self.yt_session.as_ref()?;
+                session.track_for(&id).map(|t| t.title.clone())
+            })
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "this track".into());
+        if let Some(session) = self.yt_session.as_mut() {
+            session.forget_url(&id);
+        }
+        self.dead.insert(id);
+        self.failed_in_a_row += 1;
+        let mut msg = format!("can't play {title}: {reason}");
+        if self.failed_in_a_row >= MAX_FAILED_IN_A_ROW {
+            self.failed_in_a_row = 0;
+            self.pending_play = None;
+            msg = format!("stopped after {MAX_FAILED_IN_A_ROW} failures in a row · {msg}");
+        } else if self.pending_play.is_none() {
+            self.next();
+        }
+        self.yt_error = Some(msg.clone());
+        self.yt_status = Some(msg);
+    }
+
     /// Auto-advance when the player reports a natural end-of-track. Records
     /// a "completed" listen event (strong positive) before advancing so the
     /// reco engine learns the user finished this track (DEF-034). Sets
     /// `last_natural_end` so `next()` doesn't also record a "skipped".
     pub fn on_track_ended(&mut self) {
+        self.failed_in_a_row = 0;
         if let Some(np) = self.now_playing.clone() {
             let id = np.id().to_string();
             self.record_listen_event(&id, "completed");
