@@ -4,6 +4,8 @@
 Run with: python3 scripts/yt/test_yt.py
 No test runner required (uses unittest from the stdlib).
 """
+import io
+import json
 import os
 import sys
 import unittest
@@ -12,6 +14,7 @@ from unittest import mock
 # Make yt.py importable from this directory (insert at front so our yt.py
 # shadows any same-named module on the search path).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import yt  # noqa: E402
 from yt import handle  # noqa: E402
 
 
@@ -281,6 +284,7 @@ class ResolveTests(unittest.TestCase):
                 "resolve_url", {"video_id": "4muYzftomAE", "quality": "fast"}, MockYTM()
             )
         self.assertEqual(captured.get("remote_components"), ["ejs:github"])
+        self.assertEqual(captured["extractor_args"]["youtube"]["player_client"], ["mweb"])
         self.assertNotIn(
             "remote_components",
             captured.get("extractor_args", {}).get("youtube", {}),
@@ -289,6 +293,24 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual(resolved["title"], "flos / 猫又おかゆ (Cover)")
         self.assertEqual(resolved["codec"], "AAC")
         self.assertEqual(resolved["url"], "https://example.invalid/audio-video.mp4")
+
+
+class MainLoopTests(unittest.TestCase):
+    def test_init_failure_answers_each_request_once_and_still_resolves(self):
+        # Rust pairs replies by order: an extra line would shift every reply.
+        reqs = '{"cmd": "resolve_url", "video_id": "v"}\n{"cmd": "home"}\n'
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"JUKEBOX_YT_BROWSER": ""}), \
+                mock.patch("yt._have_deps", return_value=True), \
+                mock.patch("yt._yt", side_effect=OSError("Connection refused")), \
+                mock.patch("yt.handle", return_value={"resolve": {}}), \
+                mock.patch("sys.stdin", io.StringIO(reqs)), \
+                mock.patch("sys.stderr", io.StringIO()), \
+                mock.patch("sys.stdout", out):
+            yt.main()
+        replies = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([r["ok"] for r in replies], [True, False])
+        self.assertIn("can't reach music.youtube.com", replies[1]["error"])
 
 
 if __name__ == "__main__":

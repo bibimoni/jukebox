@@ -830,7 +830,7 @@ pub struct App {
     /// from a YT content tab (Home/Explore/Charts). `on_tick` switches to
     /// the Queue view when `now_playing` transitions to `Some` — i.e. when
     /// the first track's URL resolves + playback starts. Switching earlier
-    /// would show an empty queue during the 1-2s (or 10-15s cold-start)
+    /// would show an empty queue during the 3-4s (or 10-15s cold-start)
     /// resolve, confusing the user into thinking nothing is playing.
     pub pending_yt_switch_to_queue: bool,
     /// Set on startup when the resume track's title isn't in the cache.
@@ -1034,7 +1034,7 @@ enum Resolved {
     /// A YouTube id whose stream URL isn't cached yet (cold miss). The resolve
     /// is fire-and-forget; `on_tick` swaps the player in once the URL lands.
     /// The old track keeps playing (or nothing plays, on a cold start) and the
-    /// spinner signals the pending swap — the UI never blocks on the ~1.3s
+    /// spinner signals the pending swap — the UI never blocks on the ~3-4s
     /// resolve. `App::pending_play` carries the id between this call and the
     /// `on_tick` swap.
     Pending { video_id: String },
@@ -1787,7 +1787,7 @@ impl App {
         }
         // Remote (YouTube / Mixed-no-local-hit). Two paths:
         //   - cached (url_for prefers premium → fast): instant, no block.
-        //   - cache miss: fire-and-forget BOTH tiers (fast ~1.3s + premium
+        //   - cache miss: fire-and-forget BOTH tiers (fast ~3-4s + premium
         //     ~10-15s) and return Pending. on_tick swaps the player in the
         //     moment the fast URL lands, then the progressive-upgrade path
         //     swaps up to 256k once the premium URL lands. This is fully
@@ -1865,7 +1865,12 @@ impl App {
             manual_queue: self.transport.manual_queue.clone(),
             yt_lists: &self.yt_lists,
         };
-        let next_id = self.transport.peek_next(&r, &self.catalog);
+        // A pick still waiting for its URL comes first: its premium resolve isn't
+        // sent if the browser cookies weren't ready when it was picked.
+        let next_id = self
+            .pending_play
+            .clone()
+            .or_else(|| self.transport.peek_next(&r, &self.catalog));
         let Some(id) = next_id else { return };
         // Only pre-resolve ids we'll actually stream (not local catalog hits in
         // Local/Mixed — those play from disk).
@@ -4128,7 +4133,7 @@ impl App {
         // playlist play's first track actually starts playing (now_playing
         // transitions to Some). We deferred the switch from
         // `pending_discover_start` to here so the user doesn't see an empty
-        // queue during the 1-2s (or 10-15s cold-start) URL resolve.
+        // queue during the 3-4s (or 10-15s cold-start) URL resolve.
         if self.pending_yt_switch_to_queue && self.now_playing.is_some() {
             self.pending_yt_switch_to_queue = false;
             self.view = View::Queue;
@@ -4155,7 +4160,7 @@ impl App {
             // Remember which tab we came from so we can switch to Queue AFTER
             // the first track starts playing (not now — switching now would
             // show an empty queue while the first track's URL is still
-            // resolving, which takes 1-2s fast tier or 10-15s cold-start
+            // resolving, which takes 3-4s fast tier or 10-15s cold-start
             // premium). The switch happens in on_tick when `now_playing`
             // transitions from None to Some.
             let was_yt_content_tab = self.view == View::Youtube

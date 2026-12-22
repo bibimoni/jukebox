@@ -135,7 +135,7 @@ fn spinner_glyph(app: &App) -> &'static str {
 /// `pending_play` set) or loaded but not yet playing while a resolve is in
 /// flight. Drives the `[BUFFERING]` state label and the "Buffering [title]…"
 /// now-playing slot so a cold-start pick (now_playing still None for the
-/// ~1.3s resolve) doesn't read as `[STOPPED] — nothing playing —`.
+/// ~3-4s resolve) doesn't read as `[STOPPED] — nothing playing —`.
 ///
 /// Source-aware: a LOCAL track is never "buffering" — local files resolve
 /// synchronously, so a paused local track must NOT show `[BUFFERING]` just
@@ -800,7 +800,7 @@ fn build_info_line(app: &App, width: usize) -> Line<'static> {
     let has_track = app.now_playing.is_some();
     let resolving = app.is_resolving();
     // RC11-DEF-015: a cold-miss YouTube pick (pending_play set, now_playing
-    // still None for the ~1.3s resolve) or a loaded-but-not-yet-playing track
+    // still None for the ~3-4s resolve) or a loaded-but-not-yet-playing track
     // with a resolve in flight is "buffering" — distinct from stopped and
     // paused. The bar shows [BUFFERING] + the spinner + "Buffering [title]…".
     let buffering = is_buffering(app);

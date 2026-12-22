@@ -930,7 +930,7 @@ for line in sys.stdin:
         q = (req.get("quality") or "fast")
         if q == "premium":
             # Model real timing: the premium (tv/web + nsig solver) resolve is
-            # ~10-15s, well after the ~1.3s fast tier. A short delay lets the
+            # ~10-15s, well after the ~3-4s fast tier. A short delay lets the
             # fast URL land first so a cold-miss swap starts on the fast tier
             # and the premium land later drives the progressive upgrade.
             time.sleep(0.5)
@@ -1060,7 +1060,7 @@ fn fake_sidecar_error_scope() -> std::path::PathBuf {
     let p = std::env::temp_dir().join(format!("e2e-errscope-{}-{}.py", std::process::id(), n));
     let mut f = std::fs::File::create(&p).unwrap();
     f.write_all(br#"
-import sys, json
+import sys, json, time
 for line in sys.stdin:
     line = line.strip()
     if not line: continue
@@ -1070,6 +1070,8 @@ for line in sys.stdin:
     if cmd == "ping":
         print(json.dumps({"ok": True, "data": {"pong": True}}), flush=True); continue
     if cmd == "search":
+        # Premium runs in its own process: give its error time to land first.
+        time.sleep(0.5)
         print(json.dumps({"ok": True, "data": {"search": [
             {"video_id": "s1", "title": "A", "artist": "X"},
             {"video_id": "s2", "title": "B", "artist": "Y"}
@@ -1107,8 +1109,8 @@ fn premium_preload_error_does_not_drop_an_in_flight_search() {
     );
     app.view = jukebox::tui::app::View::Youtube;
 
-    // 1. A background premium preload fires (e.g. preload_next_url) — sent
-    //    FIRST so its error response lands before the search's success.
+    // 1. A background premium preload fires (e.g. preload_next_url). Its error
+    //    lands before the search's success (the fake's search is slower).
     app.yt_session
         .as_mut()
         .unwrap()
@@ -1135,7 +1137,7 @@ fn premium_preload_error_does_not_drop_an_in_flight_search() {
             results, searching, ..
         }) = &app.overlay
         {
-            if !results.is_empty() && !*searching {
+            if !results.is_empty() && !*searching && app.yt_error.is_some() {
                 populated = true;
                 break;
             }
@@ -1214,7 +1216,7 @@ fn search_error_keeps_search_scope_when_other_error_drains_same_cycle() {
     // This fake's search SUCCEEDS; for this test we want two ERRORS, so use a
     // fake that errors on BOTH search and premium resolve (below).
     drop(s);
-    // Use a fake whose search AND premium both error.
+    // Use a fake whose search AND resolve both error.
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -1234,18 +1236,18 @@ for line in sys.stdin:
     if cmd == "search":
         print(json.dumps({"ok": False, "error": "search failed"}), flush=True); continue
     if cmd == "resolve_url":
-        print(json.dumps({"ok": False, "error": "premium failed"}), flush=True); continue
+        print(json.dumps({"ok": False, "error": "resolve failed"}), flush=True); continue
 "#,
     )
     .unwrap();
     let mut s = Session::spawn(std::path::Path::new("python3"), &p, None).unwrap();
-    // Fire a search, then a premium resolve (FIFO: search error first, then
-    // premium error). Both responses are read by the sidecar's reader thread;
+    // Fire a search, then a fast resolve (FIFO: search error first, then
+    // resolve error). Both responses are read by the sidecar's reader thread;
     // we wait until BOTH have landed, then drain them in ONE drain_paired
     // cycle (the bug only manifests when both apply in the same cycle: the
     // second/Other error used to overwrite the first/Search one).
     s.send_search("q".into()).unwrap();
-    s.send_resolve_premium("v".into()).unwrap();
+    s.send_resolve("v".into()).unwrap();
     // Poll drain_paired until both errors are staged (or timeout). The reader
     // thread buffers responses asynchronously; a fixed sleep is flaky under
     // parallel test load (SYNC-3). Poll up to ~5s.
