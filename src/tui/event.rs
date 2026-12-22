@@ -22,16 +22,19 @@
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use crossterm::event::{
-    self, DisableFocusChange, EnableFocusChange, Event, KeyEvent, KeyEventKind,
+    self, DisableFocusChange, EnableFocusChange, Event, KeyEvent, KeyEventKind, MouseEvent,
+    MouseEventKind,
 };
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use crossterm::{execute, queue};
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::Terminal;
 
 use crate::artwork::kitty as kitty_gfx;
@@ -52,6 +55,11 @@ const POLL_TIMEOUT_MS: u64 = 150;
 /// focus events ARE delivered, the poll is redundant — `FocusLost` clears
 /// the image instantly (0ms) and the poll just confirms the state.
 const PANE_ACTIVE_POLL_MS: u64 = 200;
+
+/// How often an idle screen is repainted in full, to heal a terminal whose
+/// content drifted from our buffer. Other idle frames send only what changed: a
+/// full repaint is ~7 KB, and a terminal that can't keep up blocks our writes.
+const FULL_REPAINT_EVERY: Duration = Duration::from_secs(2);
 
 /// Global slot holding the captured CoreAudio format, so the panic hook (which
 /// has no closure capture of `run`'s locals) can restore it. Set once at the
@@ -333,6 +341,60 @@ pub fn terminal_supports_raw_mode() -> bool {
     }
 }
 
+/// Clear the screen and make the next draw repaint all of it. Unlike
+/// `Terminal::clear`, this doesn't ask the terminal for the cursor position,
+/// which blocks for 2s (and then fails) when the reply is lost.
+fn clear_screen<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+    let size = terminal.size()?;
+    terminal.resize(size.into())
+}
+
+/// Undo the `AlwaysUpdate` marks the views set on nearly every cell, so this
+/// frame sends only the cells that changed.
+fn send_only_changes(buf: &mut Buffer) {
+    for cell in &mut buf.content {
+        if cell.diff_option == CellDiffOption::AlwaysUpdate {
+            cell.set_diff_option(CellDiffOption::None);
+        }
+    }
+}
+
+/// Wait up to one tick for input, then handle everything already queued, so a
+/// burst (wheel, held key) costs one redraw instead of one per event. Plain mouse
+/// movement does nothing in this app, so it doesn't end the wait. `next` returns
+/// `None` when nothing arrives in time; `handle` returns false to stop early.
+/// Returns whether any event was handled.
+fn handle_queued_input(
+    mut next: impl FnMut(Duration) -> Result<Option<Event>>,
+    mut handle: impl FnMut(Event) -> bool,
+) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_millis(POLL_TIMEOUT_MS);
+    let mut handled = false;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Some(ev) = next(if handled { Duration::ZERO } else { left })? else {
+            break;
+        };
+        let moved = matches!(
+            ev,
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Moved,
+                ..
+            })
+        );
+        if !moved {
+            handled = true;
+            if !handle(ev) {
+                break;
+            }
+        }
+        if left.is_zero() {
+            break;
+        }
+    }
+    Ok(handled)
+}
+
 /// The terminal event loop.
 ///
 /// `captured` is the pre-loop CoreAudio format snapshot (Task 7) used to
@@ -394,7 +456,7 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
 
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).context("building ratatui terminal")?;
-    terminal.clear()?;
+    clear_screen(&mut terminal)?;
 
     // Query the terminal's cell pixel size via `\x1b[16t` so the art panel
     // width matches what Kitty actually renders (no gap when the font's
@@ -438,11 +500,13 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
     // on every track/cover change, so a pointer mismatch means the art
     // changed and we need to re-transmit. Cheap to check (one `as usize`).
     let mut last_png_ptr: Option<usize> = None;
+    let mut had_input = false;
+    let mut last_full_repaint = Instant::now();
 
     while !app.should_quit {
         // Drain the SIGCONT redraw flag.
         if NEED_REDRAW.swap(false, Ordering::SeqCst) {
-            terminal.clear()?;
+            clear_screen(&mut terminal)?;
             terminal.draw(|f| view::layout::draw(f, app))?;
             let (p, r, pp) =
                 write_kitty_after_draw(app, image_placed, last_placed_rect, last_png_ptr)?;
@@ -454,7 +518,7 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
         // Drain the SIGTSTP suspend request.
         if SIGTSTP_RECEIVED.swap(false, Ordering::SeqCst) {
             handle_sigtstp()?;
-            terminal.clear()?;
+            clear_screen(&mut terminal)?;
             terminal.draw(|f| view::layout::draw(f, app))?;
             let (p, r, pp) =
                 write_kitty_after_draw(app, image_placed, last_placed_rect, last_png_ptr)?;
@@ -503,7 +567,16 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
         // draw goes to our pane's pty (invisible to the user when our pane
         // is not active) — cheap, and keeps the buffer ready for when the
         // user switches back.
-        terminal.draw(|f| view::layout::draw(f, app))?;
+        let full_repaint = had_input || last_full_repaint.elapsed() >= FULL_REPAINT_EVERY;
+        if full_repaint {
+            last_full_repaint = Instant::now();
+        }
+        terminal.draw(|f| {
+            view::layout::draw(f, app);
+            if !full_repaint {
+                send_only_changes(f.buffer_mut());
+            }
+        })?;
 
         if !pane_active {
             if image_placed {
@@ -521,8 +594,15 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
             last_png_ptr = pp;
         }
 
-        if event::poll(std::time::Duration::from_millis(POLL_TIMEOUT_MS))? {
-            match event::read()? {
+        let next = |wait| {
+            Ok(if event::poll(wait)? {
+                Some(event::read()?)
+            } else {
+                None
+            })
+        };
+        had_input = handle_queued_input(next, |ev| {
+            match ev {
                 // macOS crossterm emits both Press and Release events for
                 // each keypress. Without this filter, every key fires
                 // twice — e.g. `Ctrl+W, e` would: (1) enter edit mode on
@@ -570,7 +650,7 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
                     // didn't change in the text buffer but had a Kitty image
                     // overlay on them — leaving stale content at the old
                     // image position.
-                    let _ = terminal.clear();
+                    let _ = clear_screen(&mut terminal);
                     // NOTE: we do NOT re-query cell size here. The cell pixel
                     // size only changes when the font size changes (a Kitty
                     // action), not on pane/window resize. Querying here
@@ -580,7 +660,10 @@ pub fn run(app: &mut App, captured: Option<CapturedFormat>) -> Result<()> {
                 }
                 _ => {}
             }
-        }
+            // A draw used to run between events and keep the cursors in range.
+            app.clamp_cursors();
+            !app.should_quit
+        })?;
     }
 
     // Normal exit: the guard's Drop restores the terminal + audio. Take the
@@ -668,5 +751,90 @@ fn write_kitty_after_draw(
             }
             Ok((false, None, None))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use ratatui::backend::TestBackend;
+    use ratatui::widgets::Paragraph;
+    use std::collections::VecDeque;
+
+    fn mouse(kind: MouseEventKind) -> Event {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    /// Feed `events` through one call; returns (events handled, events left).
+    fn pump(events: Vec<Event>, keep_going: bool) -> (usize, usize) {
+        let mut queue = VecDeque::from(events);
+        let mut seen = 0;
+        let handled = handle_queued_input(
+            |_| Ok(queue.pop_front()),
+            |_| {
+                seen += 1;
+                keep_going
+            },
+        )
+        .unwrap();
+        assert_eq!(handled, seen > 0);
+        (seen, queue.len())
+    }
+
+    #[test]
+    fn a_burst_is_handled_before_the_next_redraw() {
+        let mut events = vec![mouse(MouseEventKind::Moved); 100];
+        events.extend(vec![mouse(MouseEventKind::ScrollDown); 100]);
+        events.push(Event::Key(KeyEvent::from(KeyCode::Char('j'))));
+        assert_eq!(pump(events, true), (101, 0));
+    }
+
+    #[test]
+    fn mouse_movement_alone_is_not_input() {
+        assert_eq!(pump(vec![mouse(MouseEventKind::Moved); 100], true), (0, 0));
+    }
+
+    #[test]
+    fn quitting_leaves_the_rest_of_the_queue() {
+        assert_eq!(
+            pump(vec![mouse(MouseEventKind::ScrollDown); 3], false),
+            (1, 2)
+        );
+    }
+
+    /// Endless input must not starve the redraw.
+    #[test]
+    fn endless_input_still_returns() {
+        for kind in [MouseEventKind::Moved, MouseEventKind::ScrollDown] {
+            let start = Instant::now();
+            handle_queued_input(|_| Ok(Some(mouse(kind))), |_| true).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn send_only_changes_leaves_equal_cells_out_of_the_diff() {
+        let frame = |text: &str| {
+            let mut t = Terminal::new(TestBackend::new(5, 1)).unwrap();
+            t.draw(|f| {
+                f.render_widget(Paragraph::new(text), f.area());
+                for cell in &mut f.buffer_mut().content {
+                    cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+                }
+                send_only_changes(f.buffer_mut());
+            })
+            .unwrap()
+            .buffer
+            .clone()
+        };
+        let (a, b) = (frame("1:01"), frame("1:02"));
+        assert_eq!(a.diff(&a).len(), 0);
+        assert_eq!(a.diff(&b).len(), 1);
     }
 }
